@@ -1,0 +1,70 @@
+# reverse-proxy-go configuration.
+#
+# YAML. An existing .json file still loads (YAML is a superset of JSON) but the
+# keys below are the only ones accepted — an unknown key is a startup error, not
+# a line silently ignored.
+#
+# ${VAR} and ${VAR:-fallback} are expanded from the environment. An unset
+# variable with no fallback is a startup error, so a missing secret can never
+# quietly disable authentication. Write "${JWT_SECRET}" in quotes: an unquoted
+# value starting with $ is fine, but quoting keeps secrets with : or # readable.
+#
+# Two YAML details this file guards against:
+#   - Quote a wildcard hostname: hostname: "*"   (bare * is a YAML parse error)
+#   - Never write a port with a leading zero: YAML reads 0443 as octal 291, so
+#     the proxy rejects it rather than binding a port you did not ask for.
+
+port: 8080
+
+# Global TLS fallback, used by any vhost with ssl_enabled: true that does not
+# name its own cert. Set both or neither — a half-set pair is a startup error.
+# default_crt: /etc/nginx/ssl/server.crt
+# default_key: /etc/nginx/ssl/server.key
+
+# allowed_ips: ["192.168.1.0/24"]
+# denied_ips: []
+
+vhosts:
+  # --- plain HTTP proxy ---------------------------------------------------
+  - hostname: localhost
+    upstream_url: http://localhost:11434
+    # Serves with no authentication. Required to be explicit: a vhost with no
+    # jwt_secret/jwt_pub and no allow_insecure is a startup error, so a blank
+    # secret can never mean "auth is off" by accident.
+    allow_insecure: true
+
+  # --- same upstream, second port, with an injected header ----------------
+  - hostname: 127.0.0.1
+    port: 8082
+    upstream_url: http://localhost:11434
+    allow_insecure: true
+    custom_headers:
+      Authorization: "Bearer ${API_TOKEN:-not-configured}"
+
+  # --- static site --------------------------------------------------------
+  - hostname: static.localhost
+    port: 8081
+    static_dir: public
+    static_fallback: index.html # serve index.html for unknown paths (SPA)
+    # Protect this by setting jwt_secret (HS256) or jwt_pub (RS256). Left unset
+    # only with allow_insecure: true below; delete that line and the proxy will
+    # refuse to start until you add a secret.
+    allow_insecure: true
+
+  # --- HTTPS --------------------------------------------------------------
+  # A vhost with ssl_enabled: true MUST resolve to a certificate — its own, or
+  # default_crt/default_key. No certificate is ever generated, discovered, or
+  # overwritten: if one is missing the process exits and says which field.
+  #
+  # - hostname: secure.example.com
+  #   upstream_url: http://127.0.0.1:3000
+  #   jwt_secret: "${JWT_SECRET}"
+  #   ssl_enabled: true
+  #   ssl_cert: /etc/nginx/secure.example.com.crt
+  #   ssl_key:  /etc/nginx/secure.example.com.key
+  #   response_headers:
+  #     Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+  #
+  # All vhosts on one port must agree on ssl_enabled — a single listener serves
+  # them all, so mixing is a startup error, not a vhost quietly losing TLS.
+  # Give a plain-HTTP vhost its own port.

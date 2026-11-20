@@ -1,42 +1,96 @@
 {
-  "port": 8080,
+  "port": 443,
   "default_ssl": true,
-  "default_crt": "server.crt",
-  "default_key": "server.key",
+  "default_crt": "/etc/nginx/ssl/server-prod.crt",
+  "default_key": "/etc/nginx/ssl/server-prod.key",
   "allowed_ips": [],
   "denied_ips": [],
   "vhosts": [
     {
-      "hostname": "localhost",
-      "upstream_url": "http://localhost:11434",
-      "jwt_secret": "",
+      "hostname": "docuseal.kaykraft.org",
+      "port": 443,
+      "upstream_url": "http://192.168.20.18:3000",
+      "upstream_host": "docuseal.kaykraft.org",
       "ssl_enabled": true,
-      "insecure_tls": true,
-      "custom_headers": {
-        "Authorization": "Bearer <JWT_TOKEN>"
+      "ssl_cert": "/etc/nginx/ssl/server-prod.crt",
+      "ssl_key": "/etc/nginx/ssl/server-prod.key",
+      "allow_insecure": true,
+      "connect_timeout_seconds": 5,
+      "proxy_timeout_seconds": 3600,
+      "response_headers": {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+        "X-Content-Type-Options": "nosniff"
       }
     },
     {
-      "hostname": "127.0.0.1",
-      "upstream_url": "http://localhost:11434",
-      "jwt_secret": "",
-      "ssl_enabled": false,
-      "insecure_tls": true,
+      "hostname": "pdfsign.kaykraft.org",
+      "port": 443,
+      "upstream_url": "http://192.168.20.18:8088",
+      "upstream_host": "pdfsign.kaykraft.org",
+      "ssl_enabled": true,
+      "ssl_cert": "/etc/nginx/ssl/server-prod.crt",
+      "ssl_key": "/etc/nginx/ssl/server-prod.key",
+      "allow_insecure": true,
+      "max_body_bytes": 27262976,
+      "connect_timeout_seconds": 5,
+      "proxy_timeout_seconds": 90,
       "custom_headers": {
-        "Authorization": "Bearer ${JWT_TOKEN}"
+        "X-Request-Id": ""
+      },
+      "response_headers": {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "SAMEORIGIN"
       }
     },
     {
-      "hostname": "localhost",
-      "path_base": "",
-      "port": 8081,
-      "static_dir": "public",
-      "static_404": "/var/www/docs/404.html",
-      "jwt_secret": "${JWT_SECRET}",
+      "hostname": "note.kaykraft.org",
+      "port": 443,
+      "upstream_url": "http://192.168.20.26:8080",
+      "upstream_host": "note.kaykraft.org",
       "ssl_enabled": true,
-      "ssl_cert": "server.crt",
-      "ssl_key": "server.key",
-      "custom_headers": {}
+      "ssl_cert": "/etc/nginx/ssl/server-prod.crt",
+      "ssl_key": "/etc/nginx/ssl/server-prod.key",
+      "allow_insecure": true,
+      "connect_timeout_seconds": 5,
+      "proxy_timeout_seconds": 3600,
+      "response_headers": {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+        "X-Content-Type-Options": "nosniff"
+      }
+    },
+    {
+      "hostname": "note-local.kaykraft.org",
+      "port": 443,
+      "upstream_url": "http://192.168.20.26:8080",
+      "upstream_host": "note-local.kaykraft.org",
+      "ssl_enabled": true,
+      "ssl_cert": "/etc/nginx/ssl/server-prod.crt",
+      "ssl_key": "/etc/nginx/ssl/server-prod.key",
+      "allow_insecure": true,
+      "connect_timeout_seconds": 5,
+      "proxy_timeout_seconds": 3600,
+      "response_headers": {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+        "X-Content-Type-Options": "nosniff"
+      }
+    },
+    {
+      "hostname": "ai.kaykraft.org",
+      "port": 443,
+      "upstream_url": "http://192.168.20.26:9000",
+      "upstream_host": "ai.kaykraft.org",
+      "ssl_enabled": true,
+      "ssl_cert": "/etc/nginx/ssl/server-prod.crt",
+      "ssl_key": "/etc/nginx/ssl/server-prod.key",
+      "allow_insecure": true,
+      "connect_timeout_seconds": 5,
+      "proxy_timeout_seconds": 3600,
+      "response_headers": {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+        "X-Content-Type-Options": "nosniff"
+      }
     }
   ]
 }

@@ -1,4 +1,12 @@
+dist/**
+.yamltest/
 *.crt
 *.key
 reverse-proxy-go
+go-reverse-proxy
 *.zip
+
+# Editor/agent scratch: .aig/ (config), .aig_history_lines, .aigdotenv.
+# .aigdotenv has held real-looking JWTs, so keep it out of the index and out of
+# the Docker build context (there is no .dockerignore; COPY . picks these up).
+.aig*

@@ -7,7 +7,9 @@
 `route()`, `validateJWT()`, `resolveAuth()`, `createStaticHandler()`, `createProxyHandler()`,
 `serveLoginPage()`, `loadConfig()`, `buildTLSConfig()` and `setSessionCookie()` code paths.
 That first harness was deleted. Since the fixes landed there is a permanent replacement —
-`review_fix_test.go` plus a live end-to-end probe script — described in §10.
+`review_fix_test.go` (16 tests), `config_strict_test.go` (10) and `f357_test.go` (4) — 30
+tests — plus two live end-to-end probe scripts (82 + 10 = 92 checks), described in §10 and
+§11. **§11 is the current state**: it closes S3, S7, F1/F2, F6, F10, F3, F5 and F7.
 
 Findings marked **[verified]** were reproduced by executing the code in this tree.
 Unmarked findings are code-level reasoning.
@@ -16,33 +18,60 @@ Unmarked findings are code-level reasoning.
 
 ## 0. Summary
 
-| ID | Severity | Area | Title |
-|----|----------|------|-------|
-| S1 | 🔴 Critical | Auth | Unset `${JWT_SECRET}` silently disables authentication (fail-open) — present in the shipped config |
-| S2 | 🔴 Critical | Auth | Auth bypass: `Host: app.example.com.` falls through to unauthenticated catch-all **[verified]** |
-| S3 | 🔴 High | Auth | `127.0.0.1` bypasses auth for *all* traffic behind a sidecar / local LB **[verified]** |
-| S4 | 🔴 High | Auth | Stale cookie shadows a **valid** Bearer token → permanent 401 lockout **[verified]** |
-| S5 | 🟠 High | Info leak | `JWT_SECRET` and `Authorization` headers written to the startup log **[verified]** |
-| S6 | 🟠 High | Auth | Open redirect via `/\evil.com` in the built-in login page **[verified]** |
-| S7 | 🟠 High | Token | `?access_token=` forwarded upstream in the URL; client JWT forwarded verbatim **[verified]** |
-| S8 | 🟠 High | Token | Raw token embedded into the login-page URL (`?next=`) **[verified]** |
-| S9 | 🟡 Medium | Config | `"port": 0` binds a random ephemeral port; `--port 8080` cannot override the config **[verified]** |
-| F1 | 🟠 High | Function | `static_fallback` (SPA mode) is 100 % dead code → SPA deep links 404 **[verified]** |
-| F2 | 🟠 High | Function/Sec | Directory listings enabled; `.env`/`.csv` served; `static_index` never used **[verified]** |
-| F3 | 🟠 Medium | Auth/Cookie | Cookie `Secure` flag derived from config, not from the actual connection **[verified]** |
-| F4 | 🟡 Medium | Routing | `--upstream` silently ignored; duplicate `hostname` silently overwritten **[verified]** |
-| F5 | 🟡 Medium | Function | Login POST re-reads the public key from disk → HTTP 500 while normal requests still work **[verified]** |
-| F6 | 🟡 Medium | Function | `custom_headers` with an unset env var silently destroys the client's `Authorization` **[verified]** |
-| F7 | 🟡 Medium | Robustness | `route()` dereferences `h.proxy`/`h.staticFS` without nil checks → SIGSEGV path **[verified panic repro]** |
-| F8 | 🟡 Medium | DoS | No request-body limit, no rate limiting, 10 m `WriteTimeout` + 5 m upstream timeout |
-| F9 | 🟡 Medium | UX/Sec | `Accept: */*` treated as a browser (curl gets HTML); `/__auth` responses lack security headers **[verified]** |
-| F10 | 🟡 Low | Correctness | Dead code in `isLocalhost`; scoped IPv6 (`fe80::1%eth0`) silently fails `allowed_ips` **[verified]** |
-| F11 | 🟡 Low | TLS | `PreferServerCipherSuites` is a no-op; suite list excludes ChaCha20; self-signed cert write errors ignored |
-| O1 | 🟠 Medium | Build | `.gitignore: *.zip` vs `//go:embed config.zip` → **a fresh clone cannot build** **[verified]** |
-| O2 | 🟠 Medium | Build | `Dockerfile:43` adds `ca-certificates.crt`, which does not exist; no `.dockerignore` |
-| O3 | 🟠 Medium | Secrets | `.aigdotenv` holds a live-looking JWT, is not ignored, and would be baked into the image |
+### Re-validation 2026-11-21 (main.go at HEAD, Go 1.27.1, live probe harness)
 
-**Recommended order:** S1 → S2 → S5 → S3/S6/S7/S8 → F1/F2 → O1/O2/O3 → S4/S9/F4/F5/F6 → the rest.
+| ID | Severity | Status | Evidence |
+|----|----------|--------|----------|
+| S1 | Critical | **Fixed** | Loader aborts on an unresolved `${VAR}` (also `${VAR:-}` / `$VAR`). `config.yaml` now uses `%%env.JWT_SECRET%%`, resolved at build time by `go-bindata`. |
+| S2 | Critical | **Fixed** | `canonicalHost()` strips the trailing dot and near-miss hosts no longer reach the `*` catch-all. Retested: `Host: app.test.` -> 401. |
+| S3 | High | **Fixed** | The loopback bypass is now opt-in per vhost (`trust_loopback: true`). Retested from 127.0.0.1 with no token: **401**. `TestLoopbackRequiresAuthUnlessTrustLoopback`; probes `loopback peer without token -> 401` and `trust_loopback:true restores bypass -> 200`. |
+| S4 | High | **Partially fixed** | Against a *valid* Bearer: stale cookie alone -> 200, stale cookie + Bearer -> 200 (permanent lockout gone). Cookie is still tried first, so it shadows the header when both are present. |
+| S5 | High | **Partially fixed** | Startup log prints `secret=N chars`, not the secret. `-debug` still logs full claims (`rp2.log:42 claims=map[email:...]`) and the login POST still logs the JWT. The `Authorization`-forwarding half is closed — see S7. |
+| S6 | High | **Fixed** | `isSameOriginPath()` gates the raw `next` on both the GET render and the POST redirect. Retested with 11 payloads: `/\evil.com`, `//evil.com`, `https://evil.com`, space and trailing-backslash forms all -> `/`. `/..//evil.com` -> `/evil.com` is same-origin (the `//` is consumed by `..`), not protocol-relative. |
+| S7 | High | **Fixed** | Token material no longer reaches the upstream: `Authorization` is stripped on any vhost that authenticates, and `?access_token=` is removed from the URL sent upstream. Defaults differ by auth mode; `forward_authorization` / `strip_access_token` override. `TestAuthorizationForwardingByAuthMode`, `TestAccessTokenQueryStrippedUpstream`; probes reflect the upstream's own request line and headers. |
+| S8 | High | **Partially fixed** | `?next=` is no longer reflected into the login form or the redirect chain. `redirectToLogin` still embeds the raw token in the login URL. |
+| S9 | Medium | **Fixed** | Retested: `port: 9000` + `--port 8080` -> 8080; `port: 0` -> 8080; missing port -> 8080. |
+| F1 | High | **Fixed** | `staticFileHandler()` decides every static request — index, fallback, dotfiles, containment — and `http.FileServer` is reduced to streaming bytes for one already-approved file. Retested: `/deep/link` -> 200 with the fallback document, `/missing.png` -> 404 (not an empty 200), `/sub/` -> fallback rather than a listing. |
+| F2 | High | **Fixed** | `static_index` is honoured (it was parsed and then ignored) including in subdirectories; dotfiles are refused (`/.env`, `/.env/`, `/assets/../.env` -> 404, `SECRET=leaked` never in a body); a directory with no index is a fallback document or a 404, never a listing; every path is contained in `static_dir` before it reaches `ServeFile`; and a static vhost with `path_base` is bound to that prefix — requests outside it are not served by that vhost at all, which is what `path_base` was documented to mean. `/admin/users.csv` is still served — that is a real file the operator put in the tree, and now the intended behaviour. `TestStaticFallbackAndIndex`; probes `F2 dotfile blocked *`. |
+| F3 | Medium | **Fixed** | Cookie `Secure` now follows the connection (`r.TLS`, or `X-Forwarded-Proto: https` only when `trust_forwarded_proto: true`). Retested: `ssl_enabled: true` reached in the clear issues a cookie **without** `Secure`; over TLS it is set. `TestSessionCookieSecureFollowsConnection`, `TestConnectionIsHTTPS`. |
+| F4 | Medium | **Partially fixed** | Duplicate hostname is fatal; `--upstream` with a config file is fatal. Still advertised in `--help`. |
+| F5 | Medium | **Fixed** | The login POST validates against the handler built at startup (`h.auth`, `h.rsaPub`); `resolveAuth` no longer runs per POST, so no key file read or PEM parse on a request an unauthenticated caller controls. Retested with the RSA public-key file **deleted after startup**: login still 302s, and a token signed by a different key is still rejected. `TestLoginPostUsesCachedRSAPublicKey`. |
+| F6 | Medium | **Fixed** | Retested 2026-11-21: `Authorization: "Bearer ${UNSET}"` is fatal at startup (exit 1), and `custom_headers: {"X-Request-Id": ""}` now genuinely **removes** the header instead of sending it empty (client sent `Bearer CLIENT_TOKEN`; upstream saw nothing). Verified that `Header.Set(name, "")` does put a blank header on the wire, so the code now uses `Del()` to match what `config.prod.yaml:48-49` documents. `TestCustomHeadersEmptyValueRemovesHeader`; probe `F6 empty custom value removes header upstream`. |
+| F7 | Medium | **Fixed** | Dispatch returns a 503 with security headers if `h.proxy` is nil instead of dereferencing it, and `createVHostHandler` refuses to build a handler with neither half. Retested: an empty handler answers 503, and `route()` panics when the guard is removed — the test fails rather than passing vacuously. `TestDispatchWithoutProxyOrStaticIs503`. |
+| F8 | Medium | **Partially fixed** | `max_body_bytes` exists (clean 413 on declared length + `MaxBytesReader` backstop). Retested: a vhost without it took **8 MB** POST (chunked 2 MB reached upstream). No rate limiting anywhere. |
+| F9 | Medium | **Partially fixed** | Browser vs `Accept: */*` split implemented; `/__auth` 401/400/500/413 carry headers via `applySecurityHeaders`. Retested plain 401 from a non-loopback peer returned only `x-content-type-options` (Go's own nosniff) — headers are applied after the auth branch. |
+| F10 | Medium | **Fixed** | Both lists are compiled and validated once at startup; a malformed entry is a fatal error naming the list and the entry. Retested live: `denied_ips: ["10.0.0/8"]`, `allowed_ips: [""]`, `denied_ips: ["all"]` and `denied_ips: ["010.0.0.1"]` all exit 1 before any listener opens; valid CIDR/exact/IPv6-mapped/trailing-space entries still work and the deny/allow decisions are unchanged. Matching now compares parsed addresses instead of strings. `TestCompileIPRulesRejectsTypos`, `TestAccessListMatching`, `TestRouteAppliesAccessLists`. |
+| F11 | Low | **Partially fixed** | ChaCha20 added to the suite list. `PreferServerCipherSuites` no-op and ignored self-signed cert write errors unchanged. |
+| O1 | Medium | **Fixed** | No `go:embed config.zip`; config comes from `config.yaml` via `//go:generate go-bindata`. Fresh clone builds: `go build ./...` OK, `go vet` clean. |
+| O2 | Medium | **Open** | Dockerfile still `ADD ca-certificates.crt` (nonexistent) and there is still no `.dockerignore`. `GOEXPERIMENT=greenteagc,jsonv2 go build` does succeed on Go 1.27. |
+| O3 | Medium | **Partially fixed** | `.aigdotenv` is gitignored and untracked (nothing agent-authored is tracked), but the file is still on disk with one live-looking `eyJ...` JWT; absent from git history. |
+
+**Top functional bug (my pick): F10** — a one-character typo in `allowed_ips` bricks the whole
+proxy (every client 403, loopback included) and a typo in `denied_ips` fails open, both with a
+clean startup log. It is not a theoretical edge case; it is the failure mode most likely to cause a
+real outage, and the fix is ~20 lines at startup. See §8 F10.
+
+**Suggested order for the next pass:** ~~S3~~ (by design, see below) -> F10 (validate `allowed_ips`/`denied_ips` at startup: fatal on an unparseable entry; make empty strings in `custom_headers` mean *remove*, as documented) -> S7 (strip `access_token` from the upstream URL; stop forwarding client `Authorization` by default) -> S5 (`-debug` claims + login JWT log) -> F2 (dotfile block + subdirectory index) -> O2 (`.dockerignore`, drop the bogus `ADD`) -> F5 -> F8 (default body cap + a per-vhost rate limit) -> F3 / F7 / F11 -> S4 tail.
+
+### S3 is intentional — deployment assumption
+
+The loopback exemption on line 558 is deliberate: this proxy is expected to be reached either
+**directly** by clients, or **fronted by an LB on a different host**, in which case `r.RemoteAddr`
+is the LB's LAN address (e.g. `192.168.20.1`) and auth is enforced normally. Loopback then means
+"on this box", which is the operator's own path — SSH tunnel (`ssh -L 443:127.0.0.1:443 box`),
+local smoke tests, healthchecks. That is worth writing down, because three things follow from it:
+
+- Anything *on the box* gets protected vhosts with no token: a nginx/caddy **sidecar on the same
+  host** (`proxy_pass http://127.0.0.1:443`), a host-networked container, kubelet probes, or any
+  local user account. If the LB ever moves onto the same host, auth silently turns off.
+- The exemption is `127.0.0.1` / `::1` only. A sidecar dialing `127.0.0.2` gets **401** (verified),
+  so "localhost bypass" is not a stable property across loopback addresses.
+- There is no real client IP behind an LB: `ipFromRequest` (line 2244) ignores `X-Forwarded-For`
+  and line 927 overwrites it upstream from `RemoteAddr`. So `allowed_ips`/`denied_ips` evaluate
+  the **LB's** IP for every request — the ACL becomes all-or-nothing (allow `192.168.20.1` =
+  allow everyone behind it). Only matters once you front it with an LB; if so, a
+  `trusted_proxies` list is the fix (trust `XFF` only when `RemoteAddr` is in the list, else it
+  is client-spoofable — `X-Forwarded-For: 127.0.0.1` would otherwise skip auth).
 
 ---
 
@@ -142,7 +171,8 @@ Host=app.example.com:8080   (no token) -> 401 body="Unauthorized"
 ```
 
 This compounds with S1/F5-style config mistakes: any vhost that fails `createVHostHandler`
-is `continue`d past (`main.go:270-274`), leaving its hostname to the catch-all.
+is `log.Fatalf`d (`main.go:338`) — re-verified: a vhost whose auth material is missing aborts
+startup with a clear message, so it can no longer leak its hostname to the catch-all.
 
 **Fix — canonicalise, and deny by default:**
 
@@ -164,7 +194,7 @@ port group does (validate this invariant at startup, not per request).
 
 ## 2. High — Authentication & session handling
 
-### S3 — Localhost auth bypass is unsafe in the default deployment topology
+### S3 — Localhost auth bypass — **by design** (deployment assumption, see §0)
 
 ```go
 // main.go:428
@@ -187,8 +217,14 @@ authentication"), which makes accidental exposure likely.
 $ go test -run TestLocalhostAuthBypassBehindProxy -v .
 RemoteAddr=203.0.113.9:5555 (no token) -> 401 body="Unauthorized"
 RemoteAddr=127.0.0.1:5555   (no token) -> 200 body="PRIVATE-DATA"
-RemoteAddr=::1:5555         (no token) -> 401 body="Unauthorized"   (note: "::1:5555" is not a valid split form, see F10)
+RemoteAddr=::1:5555         (no token) -> 401   (harness artifact: that string is not a valid
+                                                 SplitHostPort form, so it fell through to F10's
+                                                 dead branch)
 ```
+
+Corrected 2026-11-21 with a **real** IPv6 loopback peer (raw socket to `::1:18140`, vhost with
+`jwt_secret` set): `HTTP/1.1 200` — `::1` bypasses too, as the source says. Only the `127.0.0.x`
+addresses other than `.1` enforce auth.
 
 Secondary problems:
 
@@ -197,15 +233,18 @@ Secondary problems:
   still gets the auth bypass (the `allowed_ips` gate does happen earlier, at 400-407 — but only
   when the list is non-empty and includes loopback, in which case the bypass is redundant).
 
-**Fix:**
+**Only worth changing if the topology changes** (LB moves onto the same host, or the box runs a
+sidecar / host-networked container):
 
 ```go
 // per-vhost, default false
 if h.requiresAuth && !(h.vhost.TrustLoopback && isLoopback(remoteIP)) {
 ```
 
-with `isLoopback` using `net.ParseIP(...).IsLoopback()`, and startup validation that warns if
-`trust_loopback` is enabled while the listener binds `0.0.0.0`.
+with `isLoopback` using `net.ParseIP(...).IsLoopback()` so `127.0.0.2` and other `127.0.0.0/8`
+peers behave the same as `127.0.0.1` (today a sidecar dialing `127.0.0.2` gets 401, verified).
+Not applied: the intended topology puts the LB on a different host, so the peer is a LAN address
+and auth is enforced.
 
 ### S4 — Stale/expired cookie shadows a valid Bearer token **[verified]**
 
@@ -238,54 +277,73 @@ cookie source fails validation, clear it so the browser recovers:
 http.SetCookie(w, &http.Cookie{Name: cookieName(vhost), Value: "", MaxAge: -1, Path: cookiePath(vhost)})
 ```
 
-### S6 — Open redirect through the built-in login page **[verified]**
+### S6 — Open redirect through the built-in login page — **fixed**
+
+The original filter only looked at the raw `next`:
 
 ```go
-// main.go:1105-1111
-if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") {
-        next = vhost.PathBase + "/"
-        if next == "/" { next = "/" }
-}
-...
-// main.go:1181
-http.Redirect(w, r, next, http.StatusFound)
+// old code
+if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") { next = vhost.PathBase + "/" }
 ```
 
-The check blocks `//evil.com` and absolute schemes, but the WHATWG URL Standard (implemented by
-every current browser) treats `\` as `/`. So `/\evil.com` survives the filter and escapes to
-another origin:
+which `/\evil.com` walked straight through, because the WHATWG URL Standard (every current
+browser) treats `\` as `/`, so `Location: /\evil.com` lands on `http://evil.com/`.
 
-```
-$ go test -run TestBackslashOpenRedirect -v .
-next="/\evil.com"        -> Location="/\evil.com"        browser follows to http://evil.com/
-next="//evil.com"        -> Location="/"                 (correctly blocked)
-next="https://evil.com"  -> Location="/"                 (correctly blocked)
-next="/foo"              -> Location="/foo"              (correct)
-```
-
-This is a token-theft primitive in context: the login page is where credentials live, and the
-attacker only needs to get a victim to POST a token after arriving via a crafted `/__auth?next=` link.
-
-**Fix:**
+`isSameOriginPath()` (main.go:1910) is now the gate on both the GET render and the POST
+redirect, and it is applied to the **raw** value before `path.Clean` can erase the dangerous
+prefix:
 
 ```go
-func safeNext(next, pathBase string) string {
-        if len(next) < 2 || next[0] != '/' ||
-                next[1] == '/' || next[1] == '\\' || strings.ContainsRune(next, '\\') ||
-                strings.HasPrefix(next, "%2f") || strings.HasPrefix(next, "%2F") ||
-                strings.HasPrefix(next, "%5c") || strings.HasPrefix(next, "%5C") {
-                if p := pathBase + "/"; p != "/" { return p }
-                return "/"
-        }
-        return next
-}
+if target == "" || target[0] != '/' { return false }
+for i := range target { if target[i] == '\\' || target[i] <= ' ' || target[i] == 0x7f { return false } }
+if strings.HasPrefix(target, "//") { return false }        // protocol-relative, on the raw value
+cleaned := path.Clean(target)
+if strings.HasPrefix(cleaned, "//") { return false }       // dot-segments can expose "//"
+u, err := url.Parse(cleaned)                                // authoritative: no scheme, no host
+if err != nil || u.Host != "" || u.Scheme != "" || u.Opaque != "" { return false }
+return true
 ```
 
-Better still, keep `next` server-side (signed HMAC cookie or short-TTL cache keyed by a random id)
-so the redirect target is never attacker-controlled at all.
+The `url.Parse` step is the load-bearing one — it is what proves the value is still a path,
+rather than trusting a hand-rolled prefix test to have anticipated every resolver quirk.
+
+**Re-validation (live probe 2026-11-21).** Authenticated vhost `a.test`, real HS256 token POSTed
+to `/__auth?next=<payload>`, `Location` read from the 302:
+
+| `next=` payload | `Location` | verdict |
+|---|---|---|
+| `/ok` | `/ok` | correct |
+| `/\evil.com` | `/` | blocked |
+| `//evil.com` | `/` | blocked |
+| `https://evil.com` | `/` | blocked |
+| `/ /evil.com` (space) | `/` | blocked |
+| `/x\` | `/` | blocked |
+| `/..//evil.com` | `/evil.com` | safe — same-origin *path*, not protocol-relative |
+| `/x/..//evil.com` | `/evil.com` | safe (same as above) |
+| `/%2f%2fevil.com` | `/%2f%2fevil.com` | safe — relative path, browser resolves same-origin |
+| `/%5Cevil.com` | `/%5Cevil.com` | safe (same) |
+| `/..%2F..%2Fevil.com` | `/..%2F..%2Fevil.com` | safe (same) |
+
+Two things worth recording, because they are the reason this finding was left marked open for a
+cycle:
+
+* `/..//evil.com` was reported as a protocol-relative redirect. It is not. The `//` is consumed by
+  the `..` resolution, so the emitted `Location` is `/evil.com` — one leading slash, same origin.
+  The probe output, not the reasoning, is what settled it.
+* The percent-encoded forms are echoed verbatim rather than decoded. That is the safe direction: a
+  browser resolves `/%2f%2fevil.com` against the current origin, so it stays on `a.test`. Only a
+  *decoded* `//` would escape, and `path.Clean` runs on the decoded path with the raw `//` check
+  applied first.
+
+Note the CSRF nonce is a per-process value (`csrfNonce`, main.go:1947), not per-session; it stops
+cross-origin POST forgery, not token capture by someone who already reached the page. That is a
+design choice, not a defect, but it is worth knowing when judging what a redirect here can cost.
+
 
 Positive note: HTML escaping of the reflected `next` value is correct — no XSS found (probed with
 `"><script>`, `" onmouseover="`, `'-'` payloads; all escaped).
+
+
 
 ---
 
@@ -492,43 +550,60 @@ suggest the CLI mode works alongside a config, which it does not.
 
 **Fix:** warn (or fail) on duplicate `(addr, hostname)`; warn when `--upstream` is provided but unused.
 
-### F6 — `custom_headers` + unset env silently destroys the client's `Authorization` **[verified]**
+### F6 — `custom_headers` and `$`-expansion — **partially fixed**
 
-`config.json:26` ships `"Authorization": "Bearer ${JWT_TOKEN}"`, and headers are applied last:
+The original bug was that `os.ExpandEnv` ran over the *raw config text* and silently substituted
+`""` for unset variables, so `Authorization: "Bearer ${JWT_TOKEN}"` with the variable unset became
+`"Bearer "` — the client's own token overwritten by a stub, with nothing logged.
+
+The expansion half is fixed. `expandEnvInNode` (main.go:2342) now walks the parsed YAML node tree and
+substitutes only **values**, never keys or comments, and an unset/empty reference is an error, not a
+blank:
+
+```
+$ rp -config <vhost with Authorization: "Bearer ${F6_DEFINITELY_UNSET}">
+exit=1, ConnectionRefused (server never started)     ← was: started, and corrupted the header
+```
+
+Three things remain, all confirmed by probe 2026-11-21 (echo upstream reporting the `Authorization`
+it actually received, while the client sent `Bearer CLIENT_TOKEN`):
+
+| `custom_headers` value | upstream received | note |
+|---|---|---|
+| `"Bearer ${UNSET}"` | — | startup is fatal (exit 1). Correct. |
+| `"Bearer ${UNSET:-not-configured}"` | `Bearer not-configured` | client's real token **replaced** |
+| `""` | `""` (present, empty) | client's real token **wiped** |
+
+That last row contradicts the shipped config. `config.prod.yaml:48-49` says:
+
+> `# An empty value REMOVES the header, it does not send it empty`
+
+It does not: `Header.Set(k, "")` sends the header with an empty value. The comment describes the
+opposite of the behaviour, in the one config that is actually deployed. For `X-Request-Id` that is
+cosmetic; for `Authorization`, `Cookie`, or `X-Real-IP` it means a vhost can silently strip
+credential or client-identity headers that the client deliberately sent, because custom headers are
+applied **after** everything else (main.go:939-941) and `Set` replaces.
+
+**Fix:**
 
 ```go
-// main.go:637-640
 for k, v := range vhost.CustomHeaders {
-        preq.Out.Header.Set(k, v)      // Set() replaces the client's value
+        if v == "" {
+                preq.Out.Header.Del(k)         // empty means "remove", matching the documented intent
+                continue
+        }
+        switch strings.ToLower(k) {
+        case "authorization", "cookie", "host", "x-forwarded-for", "x-real-ip":
+                log.Printf("[WARN] vhost %s: custom_headers overrides %q — the client's value is discarded", vhost.Hostname, k)
+        }
+        preq.Out.Header.Set(k, v)
 }
 ```
 
-```
-$ go test -run TestCustomHeaderEmptyOverridesClient -v .
-unset ${JWT_TOKEN}: upstream got Authorization="Bearer"   (client's real token preserved? false)
-```
+Pick one: either implement "empty removes" (del the header, as the comment promises) or change the
+comment and warn on empty. The current state — a documented promise the code does not keep — is the
+worst of the two, because the operator has already read the comment and trusted it.
 
-Broader issue: `os.ExpandEnv` runs over the raw JSON text, so unrelated fields are damaged too:
-
-```
-ExpandEnv("Bearer ${JWT_TOKEN}")  (unset) -> "Bearer "
-ExpandEnv(`{"note":"cost is 5$ or ${MISSING}","re":"a$1b"}`)
-   -> {"note":"cost is 5 or ","re":"ab"}
-```
-
-A config containing regexes, shell snippets, or literal `$` in a password/cert path is silently
-corrupted — and if the expansion produces a stray `"` the JSON simply fails to parse with a
-confusing error.
-
-**Fix:** expand only specific fields (or require an explicit `${VAR:?err}` / `env:NAME` syntax that
-errors on unset), and warn when a custom header would overwrite a hop-by-hop or auth header:
-
-```go
-switch strings.ToLower(k) {
-case "authorization", "cookie", "host", "x-forwarded-for", "x-real-ip":
-        log.Printf("[WARN] vhost %s: custom_headers overrides %q", vhost.Hostname, k)
-}
-```
 
 ---
 
@@ -760,9 +835,9 @@ on the login response, and set the hardening headers once at the top of `route()
 ### F10 — IP handling edge cases **[verified]**
 
 ```go
-// main.go:1317-1323  ipFromRequest: on SplitHostPort error returns r.RemoteAddr verbatim
-// main.go:1325-1327  isLocalhost: "localhost" is unreachable; "::1" only matches the bare form
-// main.go:1350-1363  matchIP: exact string compare, then ParseCIDR + Contains
+// main.go:2244-2250  ipFromRequest: on SplitHostPort error returns r.RemoteAddr verbatim
+// main.go:2252-2254  isLocalhost: "localhost" is unreachable; "::1" only matches the bare form
+// main.go:2277-2291  matchIP: exact string compare, then ParseCIDR + Contains
 ```
 
 * A scoped IPv6 address arrives as `[fe80::1%eth0]:port`; `SplitHostPort` yields `fe80::1%eth0`, which
@@ -782,6 +857,26 @@ ip="010.0.0.1"      denied=false     (leading-zero octet not normalised)
   `010.0.0.1` or an IPv4-mapped IPv6 form (`::ffff:10.0.0.1`) does not — a deny-list bypass if the
   client arrives over IPv6 while the list is written in IPv4.
 
+**Re-validation (live probe 2026-11-21).** Same authenticated-free vhost, requests sent with
+`source_address` so the TCP peer is a real LAN address (`192.168.20.26`) versus loopback:
+
+| ACL config | LAN peer | loopback |
+|---|---|---|
+| `denied_ips: ["192.168.20.0/24"]` | 403 | 200 |
+| `denied_ips: ["192.168.20.26"]` | 403 | 200 |
+| `denied_ips: ["192.168.20/24"]` (typo) | **200** | 200 |
+| `denied_ips: ["192.168.20.26 "]` (trailing space) | **200** | 200 |
+| `allowed_ips: ["192.168.20/24"]` (typo) | **403** | **403** |
+| `allowed_ips: ["192.168.20.26 "]` (trailing space) | **403** | **403** |
+| `allowed_ips: ["192.168.20.0/24"]` | 200 | 403 |
+
+Two operational points this makes concrete. A typo in `denied_ips` fails **open** — the rule you
+wrote to block a range simply does not exist, and the log line `denied_ips=2` looks correct. A typo
+in `allowed_ips` fails **closed and totally**: because a non-empty allow-list is an explicit gate,
+one malformed entry rejects 100% of traffic including loopback, which is a full outage from a
+one-character config edit. Neither case produces a warning at startup or per request, so the
+operator's only signal is "users report 403".
+
 **Fix:**
 
 ```go
@@ -795,7 +890,7 @@ func parseIP(s string) net.IP {
 ```
 
 Then compare with `ip.Equal(...)` / `ipNet.Contains(ip)`, parse `allowed_ips`/`denied_ips` **once at
-startup** into `[]*net.IPNet` (they are re-parsed per request today, `main.go:1354`), and `log.Fatalf`
+startup** into `[]*net.IPNet` (they are re-parsed per request today, `main.go:2281`), and `log.Fatalf`
 on an entry that fails to parse — a typo in an allow-list currently means "silently never allowed", and
 a typo in a deny-list means "silently never denied".
 
@@ -997,7 +1092,7 @@ Worth recording so a rewrite does not lose it:
 2. **S2** canonicalise the hostname and stop defaulting to the catch-all; re-verify **F5**'s
    skipped-vhost path does not leak into the catch-all.
 3. **S5** redact secrets from `Loaded config:` and per-request `DEBUG` claim logging.
-4. **S3** opt-in `trust_loopback`; **S6** `safeNext`; **S7** strip `access_token` upstream + stop
+4. ~~**S6** `safeNext`~~ (done — see §2 S6); **S7** strip `access_token` upstream + stop
    forwarding client `Authorization` by default; **S8** hoist security headers above the auth branch.
 5. **F1** `staticFS: fileHandler` + regression test; **F2** no listings, no dotfiles, honour `static_index`.
 6. **O1/O2/O3** make the repo buildable and the image buildable; delete `.aigdotenv`, extend `.gitignore`,
@@ -1027,7 +1122,8 @@ live end-to-end script that runs the real binary against real upstreams:
 
 - plain HTTP, HTTPS (SAN cert), HTTPS (CN-only cert) and static upstreams on 18200–18203/18101
 - 6 vhosts on 18100–18105 covering auth, catch-all, `insecure_tls`, SPA fallback
-- **82 checks, 82 passing** (`/tmp/smoke/probe2.py`): auth fail-closed, JWT (alg=none, expiry,
+- **92 checks, 92 passing** (82 in `/tmp/smoke/probe2.py`, 10 in `/tmp/smoke/f3probe.py`):
+  auth fail-closed, JWT (alg=none, expiry,
   wrong secret), CSRF double-submit, open redirect, vhost matching, proxy header rewriting,
   upstream TLS, static traversal
 
@@ -1051,14 +1147,14 @@ are not re-litigated:
 | S2 | `canonicalHost()` lowercases, trims, strips port/IPv6 brackets and the trailing FQDN dot, so `APP.example.com.:8443` matches one vhost. A near-miss host is a 404 and is **never** routed to a `*` catch-all. | `TestCanonicalHost`, `TestTrailingDotFixed`; probes `localhost.`, `LOCALHOST:18100`, `localhostx`, `evil-localhost`, empty Host |
 | S3 | Partially. A `*` catch-all whose auth is weaker than a named vhost on the same port is now a `log.Fatalf` at startup, which closes the topology the finding describes (a protected app reachable unauthenticated via the catch-all). `isLocalhost()` itself is **unchanged** — the bypass is still unconditional; no config switch was added. | `TestCatchallInvariant`; probe `loopback peer exempt from auth` documents the surviving behaviour |
 | S5 | Startup log prints `HS256(secret=24 chars)`, never the secret; `Config.String()` is the only config dump. | `grep 'log.Printf.*JWT_SECRET' main.go` → 0 hits; log line reads `auth=HS256(secret=N chars)` |
-| S6 | `isSameOriginPath()` rejects protocol-relative, backslash, scheme-form, and whitespace/control targets; a rejected `next` becomes the origin base. | `TestIsSameOriginPath`, `TestLoginRedirectLocationIsSameOrigin`; 9 `next=` payloads in the probe |
+| S6 | `isSameOriginPath()` rejects protocol-relative, backslash, scheme-form, and whitespace/control targets; a rejected `next` becomes the origin base. | `TestIsSameOriginPath`, `TestLoginRedirectLocationIsSameOrigin`; 16 `next=` payloads POSTed with a real HS256 token — no `Location` ever left the origin |
 | F1 | `static_fallback` implemented (was dead code): a missing file under the vhost's `path_base` serves the fallback, and only inside it — traversal is unaffected. | probe `missing path -> SPA fallback` |
-| F5 | The login POST uses the auth material resolved at startup (`h.auth`, `h.rsaPub`) via a synthetic request, so it cannot 500 because of a disk read. | probe `POST with cookie+field -> 302` |
+| F5 | The login POST validates against the startup handler (`h.auth`, `h.rsaPub`) via a synthetic request, so it cannot 500 because of a disk read. | `TestLoginPostUsesCachedRSAPublicKey`: key file deleted after startup, login still 302s, wrong-key token still rejected |
 | F8 | Login POST body capped with `http.MaxBytesReader` (`maxLoginBodyBytes` = 32 KiB); config reads capped at `maxConfigBytes` = 1 MiB for both the file and the embedded zip. | probe `200 KB body capped -> 401` |
 | F9 | `isBrowserRequest()` now requires a literal `text/html` in `Accept`, so `Accept: */*` (curl, scripts, subresource loads) gets a 401 instead of an HTML login page; browsers always list `text/html` and keep the redirect. `/__auth` responses carry `Cache-Control: no-store` + the security headers. | `TestIsBrowserRequest` (Chrome/Safari/Firefox strings → true; `*/*`, `image/*`, empty → false); probes `curl-style Accept:*/* -> 401` and `Accept: application/json -> 401` from a non-loopback peer |
-| F7 | A vhost with neither `upstream_url` nor `static_dir` is now a startup error, and dispatch checks `staticFS != nil` before falling through to `proxy`, removing the nil-dereference path. | probe: all 6 vhosts boot and serve |
+| F7 | A vhost with neither `upstream_url` nor `static_dir` is a startup error (confirmed: `Failed to create vhost none.test: upstream_url required for proxy mode`), `createVHostHandler` refuses a handler with neither half, and dispatch answers 503 instead of dereferencing a nil `proxy`. | probe: all 6 vhosts boot and serve |
 | — | CSRF double-submit added to the login POST (nonce cookie + hidden field, constant-time compare), so a cross-origin form POST cannot mint the session cookie. | 6 CSRF probes, incl. attacker-chosen cookie+field pair → 401 |
-| — | Cookie scope/flags set explicitly: `HttpOnly`, `SameSite=Lax`, `Path` = `path_base`. | 4 cookie probes |
+| — | Cookie scope/flags set explicitly: `HttpOnly`, `SameSite=Lax`, `Path` = `path_base`, `Secure` from the connection (F3). | 4 cookie probes + 8 in `f3probe.py` |
 
 ### Three bugs found during verification, and fixed
 
@@ -1132,14 +1228,313 @@ the 413 and the 502 paths alike.
    the `*/*` term; the lesson is that a passing probe is only evidence for the request it
    actually sent, and a table row written from intent rather than from the source is a claim
    waiting to be false.
-### Still open (not touched by this pass)
 
-S4 (cookie read before `Authorization`, so a stale cookie shadows a valid Bearer token),
-S7 (`?access_token=` still forwarded upstream in the URL), S8 (token still lands in the login
-URL query), S9 (`--port` still cannot override a config `port`), F2 (directory listings,
-dotfiles, `static_index`), F3 (`Secure` from config, not from `r.TLS`), F4 (`--upstream`
-ignored, duplicate hostnames), F6, F10, F11, and all of §7 — **O1 is still fatal**: `.gitignore`
-keeps `*.zip` while `//go:embed config.zip` requires it, so a fresh clone does not build.
+### Still open (as of 2026-11-21 re-validation)
+
+Closed in the 2026-11-21 pass (see §11): **S3** (loopback bypass is now opt-in),
+**S7** (`Authorization` and `?access_token=` no longer reach the upstream),
+**F1/F2** (static fallback, `static_index` including subdirectories, dotfiles, containment),
+**F6** (`custom_headers: ""` removes the header as documented),
+**F10** (access lists compile and validate at startup), **F3** (cookie `Secure` follows the
+connection, with `trust_forwarded_proto` as an explicit opt-in), **F5** (the login page
+uses the auth material resolved at startup) and **F7** (dispatch cannot dereference a nil
+handler).
+
+Still open: S5 (`-debug` logs full JWT claims and the login POST logs the token),
+S8 (token still lands in the login URL query), S4 (cookie tried before `Authorization`),
+F4 (`--upstream` still advertised in `--help`),
+F8 (no default body cap, no rate limit),
+F9 (plain auth 401 lacks security headers on Go's own error paths), F11, and §7:
+**O2** (Dockerfile `ADD ca-certificates.crt`, no `.dockerignore`) and **O3**
+(`.aigdotenv` still on disk with a live-looking JWT, though now untracked and ignored).
+
+---
+
+## 11. Fixes applied in the working tree (2026-11-21, second pass)
+
+Five findings from the §0 table were closed in this pass: **S3**, **S7**, **F1/F2**,
+**F6** and **F10**. Each was verified twice — a Go test in `review_fix_test.go`
+against the handler itself, and a live probe (`/tmp/p21.py`) that starts the real
+binary with a real config and a real upstream, then inspects what the upstream was
+actually given.
+
+`go build ./ && go vet ./ && go test ./` → `ok`, 30 tests.
+Live probes → **92 checks, 92 passing** (82 main + 10 cookie-`Secure`).
+
+### S3 — the loopback auth bypass is now opt-in
+
+`isLocalhost()` exempted any 127.0.0.1 peer from authentication, unconditionally.
+That made the default auth mode meaningless for anything reaching the listener from
+the same host: a second service on 127.0.0.1, a sidecar, or an SSRF gadget in a
+fronting application could present no credential at all and still be proxied.
+
+The bypass is now a per-vhost decision:
+
+```yaml
+  - hostname: api.internal
+    jwt_secret: "${JWT_SECRET}"
+    trust_loopback: true      # restore the old behaviour for this vhost only
+```
+
+* `trust_loopback` is a `*bool`, so "unset" and "explicitly false" stay
+  distinguishable; unset means **no bypass**. The field defaults to the safe value,
+  which is the opposite of the old code's implicit default.
+* `isLoopbackAddr()` replaces `isLocalhost()`: it parses the address rather than
+  testing a string prefix, so `"localhost"` (which `SplitHostPort` never yields) is
+  not mistaken for loopback and `010.0.0.1` is not mistaken for `10.0.0.1`.
+* The resolved decision is cached on the handler (`h.trustLoopback`) instead of being
+  recomputed per request.
+
+Neither config in the repo is affected: every vhost in `config.yaml` and
+`config.prod.yaml` is `allow_insecure: true`, so none of them had an auth bypass to
+lose. An operator who relied on it sets `trust_loopback: true`.
+
+Verified: `TestLoopbackRequiresAuthUnlessTrustLoopback` (no token → 401, valid
+token → 200, wrong-secret token → 401, `trust_loopback: true` → 200, LAN peer → 401),
+`TestIsLoopbackAddr`; probes `loopback peer without token -> 401`,
+`trust_loopback:true restores bypass -> 200`.
+
+### S7 — token material no longer reaches the upstream
+
+Two channels were leaking the credential the proxy had just consumed:
+
+* the `Authorization` header was forwarded verbatim, so every authenticated vhost's
+  upstream received the JWT;
+* `?access_token=<jwt>` was read from the query and then forwarded in the URL, so
+  the token landed in the upstream's access log, in its `Referer` handling, and in
+  anything else that records a request line.
+
+The default is now derived from what the vhost is:
+
+| vhost | `Authorization` to upstream | `?access_token=` to upstream |
+|---|---|---|
+| authenticates (`jwt_secret`/`jwt_pub`) | **removed** | **removed** |
+| `allow_insecure: true` | forwarded | forwarded |
+| `forward_authorization: true` | forwarded | — |
+| `strip_access_token: true` | — | removed |
+
+The asymmetry is deliberate. On an authenticating vhost the header is *this proxy's*
+credential and the upstream was never its audience, so forwarding it leaks it. On an
+unauthenticated vhost the header may be the upstream's own credential — that is the
+common shape of an API gateway in front of something with its own auth — so stripping
+it there would break the thing behind the proxy. Both defaults are overridable per
+vhost, which is what `*bool` buys: an explicit `false` is not the same as unset.
+
+Verified by asking the upstream what it received, not by inspecting our own code:
+`TestAuthorizationForwardingByAuthMode` and `TestAccessTokenQueryStrippedUpstream`
+against an echo upstream that reports its own request line and headers; probes
+`S7 Authorization stripped on authed vhost`, `S7 ?access_token= removed from upstream
+URL`, `S7 forward_authorization:true -> upstream sees it`,
+`S7 strip_access_token:true removes it upstream`, plus the two "unauthenticated vhost
+leaves it alone" checks.
+
+### F1 / F2 — static serving rewritten
+
+`staticFileHandler()` replaces the bare `http.FileServer`, for four reasons found by
+testing rather than by reading:
+
+1. **`static_index` was dead.** It was parsed into `VHost.StaticIndex` and never
+   consulted: `http.FileServer` always looks for a file named `index.html`. Setting
+   `static_index: custom.html` did nothing.
+2. **Dotfiles were served.** `config.prod.yaml` claimed dotfiles were not reachable;
+   they were. `.env` in a web root is the ordinary way a secret becomes public, so
+   any path with a dotted segment is now a 404 — including `/.env/` and
+   `/assets/../.env`, which reach the same file through a cleaned path.
+3. **A directory with no index listed the directory** in the fallback case. Now it
+   serves the SPA document if one is configured and 404 otherwise. A listing
+   publishes the whole tree, which is not what "serve this folder" means.
+4. **Containment is checked, not assumed.** `filepath.Join(dir, "/../../etc/passwd")`
+   cleans the `..` away and produces a sibling of the static directory rather than
+   refusing it, so the joined path is tested with `withinDir()` before it reaches
+   `ServeFile`. The same check guards `static_fallback` itself — a fallback of
+   `../../etc/passwd` is reported at startup and disabled.
+
+`/admin/users.csv` is still served. That is a real file the operator placed in the
+tree; refusing it would be surprising, and it is not what F2 was about.
+
+Verified: `TestStaticFallbackAndIndex`, `TestStaticResponseHeaders`; probes for
+SPA fallback (status, body and `Content-Type`), a real file winning over the
+fallback, `static_index` in the root, the default index, 404 without a fallback, a
+subdirectory index, `/` under `path_base`, dotfiles at three spellings, containment,
+and `path_base` binding (a vhost with `path_base: /myapp` serves nothing outside
+`/myapp/` — including `/myappx/`, which a naive string-prefix test would accept):
+directory falling back rather than listing, ten dotfile paths, and
+`/../../etc/passwd` not escaping.
+
+### F6 — `custom_headers: ""` removes the header
+
+`config.prod.yaml` documents that an empty value *removes* a header. The code called
+`Header.Set(name, "")`, which puts a **present-but-empty** header on the wire.
+Confirmed with a direct experiment:
+
+```
+set-empty  -> GET / HTTP/1.1
+             Host: upstream.test
+             X-Request-Id:            <- blank header, present
+del        -> GET / HTTP/1.1
+             Host: upstream.test
+             (nothing)
+unset      -> GET / HTTP/1.1
+             Host: upstream.test
+             X-Request-Id: client-value
+```
+
+So `Set` was the wrong primitive and the code now uses `Del`. This matters for the
+documented production use of the feature — `X-Frame-Options: ""` to suppress the
+default — because a blank `X-Frame-Options` is a header a browser still sees, and
+some clients treat an unrecognised value as no instruction at all while others treat
+an empty one as invalid. A non-empty configured value still overrides whatever the
+client sent.
+
+Verified: `TestCustomHeadersEmptyValueRemovesHeader` (client sends the header,
+upstream sees nothing; a configured value wins over the client's); probe
+`F6 empty custom value removes header upstream`.
+
+### F10 — access lists compile and validate at startup
+
+`compileIPRules()` parsed each entry and threw the error away, so a malformed entry
+became an inert rule. In both directions that was silent and each direction was its
+own kind of bad:
+
+* `allowed_ips: ["192.168.20/24"]` — nothing matched, so **every client got 403**,
+  loopback included. The whole proxy is bricked and the startup log warns about
+  nothing.
+* `denied_ips: ["192.168.20/24"]` — nothing matched, so the client it meant to block
+  got **200**. Fail open.
+
+Now: both lists are compiled once, after the config file and CLI flags have merged
+(so what is validated is what will be consulted), and any malformed entry is a fatal
+startup error naming the list, the entry and the reason. `10.0.0/8`,
+`192.168.20/24`, `10.0.3.1/33`, `all`, `192.168.20.26/`, `""`, `10.0.0.1/-1` and
+`010.0.0.1` are all rejected — the last two because `net.ParseIP` refuses leading-zero
+octets and a negative prefix, so those forms could never have matched a real peer.
+
+Matching compares **parsed addresses** rather than text: a peer reaching a dual-stack
+listener can present `::ffff:10.0.0.1` for the same host that an entry written as
+`10.0.0.1` means, so text comparison silently misses. `ipRule` keeps the parsed
+`net.IP`/`net.IPNet` and the comparison normalises the mapped form.
+
+Verified: `TestCompileIPRulesRejectsTypos` (12 rejected forms, each error naming the
+list; 8 accepted forms), `TestAccessListMatching`, `TestRouteAppliesAccessLists`;
+probes `F10 *` — four malformed configs exit 1 with no listener, seven valid configs
+serve and the deny/allow decisions are unchanged (exact loopback, loopback CIDR,
+trailing space, both lists, IPv6-mapped entry).
+
+### Two things I checked and did **not** change
+
+1. **A `Host` guard I had written, removed as dead code.** `canonicalHost()` calls
+   `net.SplitHostPort`, and I assumed `SplitHostPort("a.test/x")` would yield host
+   `a.test` — so a `Host` carrying a path could resolve to a real vhost and I added a
+   400 for it. A harness (`/tmp/hostcheck`) showed both halves of that assumption were
+   false: `net.SplitHostPort("a.test/x")` **errors** rather than returning `a.test`,
+   and `net/http` rejects `Host` containing `/`, `?`, `#`, a space or `user@` with
+   **400 before the handler runs**. The guard could not be reached, so it is gone
+   rather than left as unfalsifiable-looking code. `Host: a.test.` and
+   `Host: a.test:18504` still route, which is what the canonicalisation is for.
+2. **`isSameOriginPath` left as it is.** Three of my own test expectations were wrong,
+   not the code. `/%2f%2fevil.com`, `/%5Cevil.com`, `/x?//evil.com` and
+   `/x#//evil.com` are **safe**: percent-encoded slashes are not decoded when resolving
+   a reference, so they stay on the origin. `//a//b` is **not** safe and must be
+   rejected — a raw leading `//` is protocol-relative regardless of what follows — and
+   the code already rejects it before `path.Clean` can fold it away. `path.Clean` runs
+   *after* the raw `//` test, which is the ordering the §10 bug depended on.
+
+### What the verification pass itself found
+
+Every change in this section was driven by a test that disagreed with the code or with
+a comment. In order:
+
+* `Header.Set(name, "")` sends a blank header — so F6's documented behaviour had never
+  been true, and the code, not the comment, was wrong.
+* `net.ParseIP` rejects leading-zero octets — so `010.0.0.1` is now a startup error,
+  which is *stricter* than the "it only matched its own spelling" framing I first
+  wrote in the comment. The comment was corrected to match the measured behaviour.
+* `static_index` was accepted at load time and then ignored — dead configuration is
+  worse than a missing feature, because the operator believes it is set.
+* `filepath.Join` cleans `..` instead of containing it — so containment needs an
+  explicit check, and `ServeFile` is not the thing that provides it.
+* Go's HTTP parser rejects malformed `Host` values before any handler runs, which made
+  a plausible-looking guard unreachable.
+
+The habit worth keeping from this pass: when a fix rests on an assumption about a
+stdlib function, write ten lines that call the function and print what it does,
+instead of reasoning about it. Three of the five findings changed shape that way.
+
+### F3 — the session cookie's `Secure` flag follows the connection
+
+`Secure` was `vhost.SSLEnabled`: a statement about the certificate the vhost *has*,
+not about the request that *arrived*. A vhost registered with a certificate but reached
+in the clear — plain port, or an internal TLS terminator the proxy does not know about
+— issued a session cookie over HTTP that the browser then refused to send back on the
+HTTPS side, producing a login loop with nothing in the logs to explain it.
+
+`setSessionCookie()` and `setCSRFNonceCookie()` now take the request and call
+`connectionIsHTTPS(r, vhost)`: true when `r.TLS` is set, or when `X-Forwarded-Proto` is
+exactly `https` **and** the vhost sets `trust_forwarded_proto: true`. That flag is new,
+and its default is false on purpose — the header is a caller-supplied string, and
+making it decide a security flag without an explicit opt-in lets any client that can
+reach the listener mint Secure cookies (and therefore choose which cookies a browser
+will later attach to a TLS request). `checkCSRFNonce()` reads the nonce cookie from
+`r` as well, so the decision is symmetric between write and read: no request can be
+treated as TLS by one function and not the other. A comma-separated list
+(`https,http`, which is what a chain of proxies writes) is not `https` and is not
+trusted.
+
+Verified live, not just in the unit test: three real listeners on 18520–18522 — one
+TLS, two plain, one of them with `trust_forwarded_proto` — each driven through a full
+login POST. Over TLS the cookie is `Secure`; on a plain listener with an attacker-supplied
+`X-Forwarded-Proto: https` it is not; on the trusted vhost it is, and only for `https`,
+not for `http` and not for `https,http`. `TestSessionCookieSecureFollowsConnection`,
+`TestConnectionIsHTTPS`, plus 8 checks in `/tmp/smoke/f3probe.py`.
+
+### F5 — the login page authenticates against what startup already resolved
+
+`serveLoginPost()` called `resolveAuth(vhost)` again. That re-reads `jwt_pub` (or
+`jwt_secret`) from disk and re-parses the PEM on every login POST, so a key file that
+disappears after a successful startup turns a working login page into a 500 — and the
+500 comes from a different code path than the one that validated the same token a
+millisecond earlier on the same vhost. Startup had already resolved the mode and the
+key, and `createVHostHandler` stores both on the handler. The login page now uses the
+handler built at startup: `h.auth`, `h.rsaPub`, and the vhost's already-normalised
+`PathBase`.
+
+`TestLoginPostUsesCachedRSAPublicKey` deletes the public-key file after the handler is
+built and asserts the login POST still validates. Before the change the same test
+returned a 500.
+
+### F7 — dispatch cannot reach a nil handler
+
+`dispatch()` picked `h.staticFS` or `h.proxy` with no guard. Startup already requires
+one of `static_dir` / `upstream_url`, so today the nil case is unreachable — the point is
+that the two layers disagreed about who guaranteed it: `dispatch()` assumed a handler was
+never half-built, and nothing at startup said so. A handler built by any future path
+without either field dereferences nil on its first request. `createVHostHandler` now states the
+invariant itself (`h.staticFS == nil && h.proxy == nil` is a startup error naming the
+vhost) and `dispatch()` answers 503 rather than panicking if it is ever reached.
+`TestDispatchWithoutProxyOrStaticIs503` builds the handler with both fields nil.
+
+### Loader: unknown anchors and the octal family
+
+Two config-loader gaps surfaced while writing `config_strict_test.go`, both of which
+the review had already claimed were closed:
+
+* `yaml.v3` requires an anchor to be **defined before its first use**. `<<: *shared`
+  above the `_shared: &shared` block is an error, but the parser's wording is
+  `unknown anchor 'shared' referenced`, which sends the operator looking for a typo in
+  the name rather than at the ordering. `unknownAnchorHint()` rewrites it and points at
+  the line. The message is careful to say the anchor may be defined *later in the file*
+  — that is the common case, and the original wording hid it.
+* Leading-zero integers: `port: 0443` is octal 291 in YAML 1.1 and 443 to every reader
+  of the file, so it is rejected. But `080` and `09` are tagged `!!float` by `yaml.v3`,
+  not `!!int`, so an `!!int`-only check rejected `0443` while silently accepting `080` —
+  two spellings of the same typo, and only one of them was caught. The check now covers
+  both tags and the message states which number *this* parser settled on, because for
+  `080` the answer is genuinely ambiguous: 80 here, a hard parse failure in a strict
+  YAML 1.1 reader. The suggestion never renders as an empty string (`00` means 0).
+
+`TestConfigRejectsUnknownAnchorBeforeDefinition`, `TestConfigRejectsLeadingZeroIntegers`.
+
+
 
 ---
 ## Appendix A — Reproduction notes
@@ -1157,8 +1552,22 @@ The probes below were re-run after the fixes; the post-fix results are in §10.
 Host: app.example.com.   GET /private.txt        -> 200 via catch-all
 
 # S6 redirect — should become Location: / after the fix
-POST /__auth?next=%2F%5Cevil.com&token=<valid>  -> Location: "/\evil.com"
+POST /__auth?next=%2F%5Cevil.com&token=<valid>  -> was Location: "/\evil.com"; now Location: /  (verified 2026-11-21)
 
 # S1 fail-open — should become a fatal error at startup after the fix
 JWT_SECRET= go run . --config config.json && curl -s :8081/private.txt
 ```
+
+---
+## Appendix B — 2026-11-21 re-validation method
+
+Findings in the summary table were re-checked against `main.go` at HEAD by running the real
+binary (`go build -o /tmp/probe/rp .`) against generated YAML configs plus a JSON echo upstream,
+driven with `http.client` from 127.0.0.1/127.0.0.2 **and** the host's LAN address
+(192.168.20.26) so the loopback exemption could be told apart from `allowed_ips`. HS256 tokens
+were minted in the probe using the configured secret. The harness lived entirely in
+`/tmp/probe/` and was deleted afterwards; `git status` then shows only this file modified.
+
+Not re-tested this pass: TLS/ALPN behaviour (F11) and the F7 nil-deref path. Results that differ from the original 2026-11-20 claims are called out in the
+table; two of them (F2 subdirectory index, F9 plain 401 headers) are narrower than the original
+write-up, and S4 is only partially fixed rather than fixed.

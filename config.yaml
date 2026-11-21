@@ -21,8 +21,26 @@ port: 8080
 # default_crt: /etc/nginx/ssl/server.crt
 # default_key: /etc/nginx/ssl/server.key
 
+# Access lists, checked against the TCP peer address before anything else.
+# An empty or missing list means "no restriction". A deny match wins over an
+# allow match. Entries are host addresses or CIDR blocks; both lists are
+# validated at startup, so a typo is an error that names the entry rather than
+# a rule that silently matches nothing. That matters in both directions: a bad
+# allowed_ips entry used to 403 every client, and a bad denied_ips entry used
+# to deny nobody.
 # allowed_ips: ["192.168.1.0/24"]
-# denied_ips: []
+# denied_ips: ["10.0.0.0/8"]
+
+# Three per-vhost switches control what the upstream is given. They matter
+# because this proxy consumes a credential to authorise a request, and the
+# upstream should not receive something it was never the audience for. See the
+# commented HTTPS vhost below for the syntax.
+#
+#   trust_loopback         restore the old "a 127.0.0.1 peer needs no token"
+#   forward_authorization  send the client's Authorization header upstream
+#   strip_access_token     remove ?access_token= from the URL sent upstream
+#   trust_forwarded_proto  trust "X-Forwarded-Proto: https" when deciding the
+#                          cookie's Secure flag (only if TLS ends in front)
 
 vhosts:
   # --- plain HTTP proxy ---------------------------------------------------
@@ -58,6 +76,16 @@ vhosts:
   #
   # - hostname: secure.example.com
   #   upstream_url: http://127.0.0.1:3000
+  #   # A vhost that authenticates strips the client's Authorization header and
+  #   # any ?access_token= before proxying, because that credential authorised
+  #   # *this* request. Set these to opt back in — for example an upstream that
+  #   # runs its own JWT checks:
+  #   # forward_authorization: true
+  #   # strip_access_token: false
+  #   #
+  #   # trust_loopback: true lets a 127.0.0.1 peer through without a token, the
+  #   # way this proxy behaved before. Off by default: without it, a sidecar or
+  #   # an SSRF gadget on the same host is proxied with no credential at all.
   #   jwt_secret: "${JWT_SECRET}"
   #   ssl_enabled: true
   #   ssl_cert: /etc/nginx/secure.example.com.crt

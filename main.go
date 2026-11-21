@@ -76,6 +76,34 @@ type VHost struct {
 	UpstreamHost  string            `yaml:"upstream_host"`
 	InsecureTLS   bool              `yaml:"insecure_tls"`
 	CustomHeaders map[string]string `yaml:"custom_headers"`
+	// ForwardAuthorization controls whether the client's own Authorization
+	// header is passed on to the upstream.
+	//   unset  → forward only when this vhost has NO auth of its own. When the
+	//            vhost validates the JWT itself, that header is the credential
+	//            addressed to *this proxy*; forwarding it puts a signed token
+	//            into the upstream's access log.
+	//   true   → always forward (upstream is JWT-aware and needs the token).
+	//   false  → never forward.
+	ForwardAuthorization *bool `yaml:"forward_authorization"`
+	// StripAccessToken removes ?access_token= from the URL sent upstream.
+	//   unset  → remove when this vhost has auth of its own (the proxy already
+	//            consumed the token; leaving it in the URL logs it upstream, in
+	//            Referer headers and in browser history).
+	//   true/false → explicit.
+	StripAccessToken *bool `yaml:"strip_access_token"`
+	// TrustLoopback opts a vhost back into the historical behaviour of
+	// bypassing JWT auth for requests whose TCP peer is loopback. Default
+	// false: a reverse proxy listening on 127.0.0.1, a sidecar on the same
+	// host, or an SSRF gadget inside a fronting application can otherwise
+	// present no credential at all and still be proxied.
+	TrustLoopback bool `yaml:"trust_loopback"`
+
+	// TrustForwardedProto accepts "X-Forwarded-Proto: https" as evidence that the
+	// client's connection was TLS, for deployments where something in front
+	// terminates TLS. Without it, a plaintext connection always issues a
+	// non-Secure cookie — correct for a direct connection, wrong for a proxied
+	// one, so the deployment has to say which it is.
+	TrustForwardedProto bool `yaml:"trust_forwarded_proto"`
 	// ResponseHeaders are added to every proxied/static response for this
 	// vhost, mirroring nginx "add_header ... always". An upstream that already
 	// sends the header is overridden.
@@ -165,6 +193,10 @@ type vhostHandler struct {
 	requiresAuth bool
 	auth         authMode
 	rsaPub       *rsa.PublicKey // pre-parsed at startup; nil for HS256/none
+	// trustLoopback is the vhost's trust_loopback setting, resolved once at
+	// startup alongside requiresAuth. The auth decision is made from the
+	// resolved config exactly once, so the request path re-reads no globals.
+	trustLoopback bool
 }
 
 // portGroup bundles all vhosts that share the same listen address:port.
@@ -550,12 +582,18 @@ func (grp *portGroup) route(w http.ResponseWriter, r *http.Request) {
 	// Built-in login page — serves before auth so unauthenticated browsers
 	// can reach it. Matches the full path including PathBase (e.g. /myapp/__auth).
 	if h.requiresAuth && r.URL.Path == loginPath(h.vhost) {
-		serveLoginPage(w, r, h.vhost)
+		serveLoginPage(w, r, h)
 		return
 	}
 
-	// JWT auth (localhost requests bypass auth)
-	if h.requiresAuth && !isLocalhost(remoteIP) {
+	// JWT auth. A loopback peer bypasses authentication only when the vhost
+	// opts in with trust_loopback; by default it must present a token like any
+	// other client. The bypass used to be unconditional, which made the
+	// default authentication mode meaningless for anything reaching the
+	// listener from the same host: a second service on 127.0.0.1, a sidecar,
+	// or an SSRF gadget in a fronting application could present no credential
+	// at all and still be proxied.
+	if h.requiresAuth && !(h.trustLoopback && isLoopbackAddr(remoteIP)) {
 		res, err := validateJWT(r, h)
 		if err != nil {
 			log.Printf("JWT [%s]: %v", h.vhost.Hostname, err)
@@ -604,9 +642,17 @@ func (grp *portGroup) route(w http.ResponseWriter, r *http.Request) {
 	if h.staticFS != nil {
 		applySecurityHeaders(w.Header(), h.vhost)
 		h.staticFS.ServeHTTP(w, r)
-	} else {
-		h.proxy.ServeHTTP(w, r)
+		return
 	}
+	// Startup validation is what makes this unreachable, but a nil dereference
+	// inside a served request is a 500 plus a stack trace in the log rather than
+	// anything an operator can act on, so say it plainly instead.
+	if h.proxy == nil {
+		applySecurityHeaders(w.Header(), h.vhost)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	h.proxy.ServeHTTP(w, r)
 }
 
 // canonicalHost normalises a value for vhost matching: it trims and lowercases
@@ -727,15 +773,22 @@ func createVHostHandler(vhost VHost) (*vhostHandler, error) {
 	if vhost.StaticDir != "" {
 		h, err = createStaticHandler(vhost)
 	} else {
-		h, err = createProxyHandler(vhost)
+		h, err = createProxyHandler(vhost, mode != authNone)
 	}
 	if err != nil {
 		return nil, err
+	}
+	// One of the two must exist. This is the invariant dispatch relies on, so it
+	// is stated here rather than left to fall out of the branches above: a vhost
+	// that ends up with neither would panic on its first request.
+	if h.staticFS == nil && h.proxy == nil {
+		return nil, fmt.Errorf("vhost %q: neither static_dir nor upstream_url produced a handler", vhost.Hostname)
 	}
 
 	h.auth = mode
 	h.rsaPub = rsaPub
 	h.requiresAuth = mode != authNone
+	h.trustLoopback = vhost.TrustLoopback
 	return h, nil
 }
 
@@ -832,7 +885,14 @@ func proxyErrorHandler(vhost VHost) func(http.ResponseWriter, *http.Request, err
 	}
 }
 
-func createProxyHandler(vhost VHost) (*vhostHandler, error) {
+// createProxyHandler builds the reverse proxy for one vhost.
+//
+// requiresAuth is passed in rather than recomputed here: it is the decision
+// resolveAuth already made, and the Rewrite closure needs it per request to
+// decide whether the client's Authorization header is this proxy's credential
+// (consume it) or the upstream's (forward it). Re-deriving it from the vhost
+// fields here would put a second copy of the auth-mode logic in a second place.
+func createProxyHandler(vhost VHost, requiresAuth bool) (*vhostHandler, error) {
 	log.Printf("Creating createProxyHandler for VHOST %s => %s\n", vhost.Hostname, vhost.UpstreamURL)
 	if vhost.UpstreamURL == "" {
 		return nil, fmt.Errorf("upstream_url required for proxy mode")
@@ -935,8 +995,53 @@ func createProxyHandler(vhost VHost) (*vhostHandler, error) {
 			// spoofing because we never read it from an inbound header.
 			preq.Out.Header.Set("X-Real-IP", ipFromRequest(preq.In))
 
+			// The client's Authorization header is the credential addressed
+			// to *this* proxy whenever the vhost validates a JWT: forwarding
+			// it hands a signed token to the upstream, which logs it and can
+			// replay it against this same proxy. Default is therefore
+			// "forward only when we did not consume it here" — i.e. forward
+			// for unauthenticated vhosts, where the header is the upstream's
+			// own credential. forward_authorization: true opts back in for
+			// JWT-aware upstreams; false always strips.
+			if fh := preq.In.Header.Get("Authorization"); fh != "" {
+				preq.Out.Header.Set("Authorization", fh)
+				if vhost.ForwardAuthorization != nil {
+					if !*vhost.ForwardAuthorization {
+						preq.Out.Header.Del("Authorization")
+					}
+				} else if requiresAuth {
+					preq.Out.Header.Del("Authorization")
+				}
+			}
+
+			// The token in the query string has already been consumed by the
+			// proxy. Left in place it is logged by the upstream, repeated in
+			// Referer headers and kept in browser history, so it is removed
+			// from the URL we send when this vhost is the token's audience.
+			// Query values are copied verbatim, so this runs after SetURL.
+			stripToken := requiresAuth
+			if vhost.StripAccessToken != nil {
+				stripToken = *vhost.StripAccessToken
+			}
+			if stripToken && preq.In.URL.Query().Get("access_token") != "" {
+				q := preq.Out.URL.Query()
+				q.Del("access_token")
+				preq.Out.URL.RawQuery = q.Encode()
+			}
+
 			// Custom headers defined in the vhost config.
 			for k, v := range vhost.CustomHeaders {
+				// An empty configured value means "this header must not be
+				// sent", not "send it empty" — Del also drops whatever the
+				// client supplied. That is what keeps
+				// "Authorization: ${JWT_TOKEN}" safe when the variable is
+				// unset: the client's own Authorization is removed too,
+				// rather than being forwarded under a header the operator
+				// believed they had replaced.
+				if v == "" {
+					preq.Out.Header.Del(k)
+					continue
+				}
 				preq.Out.Header.Set(k, v)
 			}
 			if DEBUG {
@@ -968,7 +1073,7 @@ func createProxyHandler(vhost VHost) (*vhostHandler, error) {
 	return &vhostHandler{
 		vhost: vhost,
 		proxy: proxy,
-		// requiresAuth / auth / rsaPub are set by createVHostHandler
+		// requiresAuth / auth / rsaPub / trustLoopback are set by createVHostHandler
 	}, nil
 }
 
@@ -992,6 +1097,110 @@ func proxyResponseTimeout(vhost VHost) time.Duration {
 	return 5 * time.Minute
 }
 
+// staticFileHandler answers one static request. It is used instead of
+// http.FileServer's own directory handling for three reasons:
+//
+//   - static_index is honoured. FileServer always looks for "index.html", so
+//     the setting was accepted at load time and then ignored.
+//   - a directory is never listed. A listing publishes the whole tree, which is
+//     rarely what an operator means by "serve this folder".
+//   - dotfiles are refused. .env sitting in a web root is the common way a
+//     secret ends up public.
+//
+// static_fallback is applied here too: an unknown path returns the SPA document
+// with 200 so the client-side router can take over, and 404 when no fallback is
+// configured. Paths are checked against the directory before they reach
+// ServeFile, because Join cleans ".." instead of containing it.
+func staticFileHandler(vhost VHost, stripPrefix string, inner http.Handler) http.Handler {
+	dir := vhost.StaticDir
+	index := vhost.StaticIndex
+	if index == "" {
+		index = "index.html"
+	}
+	fallback := strings.TrimPrefix(vhost.StaticFallback, "/")
+	if fallback != "" {
+		candidate := filepath.Join(dir, filepath.FromSlash(fallback))
+		if !withinDir(dir, candidate) {
+			log.Printf("[WARN] vhost %s: static_fallback %q escapes static_dir; fallback disabled",
+				vhost.Hostname, vhost.StaticFallback)
+			fallback = ""
+		} else {
+			fallback = candidate
+		}
+	}
+
+	notFound := func(w http.ResponseWriter, r *http.Request) {
+		applySecurityHeaders(w.Header(), vhost)
+		http.Error(w, "Not Found", http.StatusNotFound)
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Remove the mount-point prefix, but only where it is actually present.
+		// Trimming unconditionally would serve this app for any path at all:
+		// with path_base /myapp, "/" would return the index and "/other" would
+		// return the SPA document, so the prefix would name nothing.
+		p := r.URL.Path
+		if stripPrefix != "" {
+			switch {
+			case p == stripPrefix:
+				p = "/"
+			case strings.HasPrefix(p, stripPrefix+"/"):
+				p = strings.TrimPrefix(p, stripPrefix)
+			default:
+				notFound(w, r)
+				return
+			}
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		if isDotfilePath(p) {
+			notFound(w, r)
+			return
+		}
+
+		full := filepath.Join(dir, filepath.FromSlash(p))
+		if !withinDir(dir, full) {
+			notFound(w, r)
+			return
+		}
+
+		info, err := os.Stat(full)
+		if err == nil && info.IsDir() {
+			idx := filepath.Join(full, filepath.FromSlash(index))
+			if withinDir(dir, idx) {
+				if i2, err := os.Stat(idx); err == nil && !i2.IsDir() {
+					applySecurityHeaders(w.Header(), vhost)
+					http.ServeFile(w, r, idx)
+					return
+				}
+			}
+			// A directory with no index: the SPA document if there is one,
+			// otherwise a 404 rather than a directory listing.
+			if fallback != "" {
+				applySecurityHeaders(w.Header(), vhost)
+				http.ServeFile(w, r, fallback)
+				return
+			}
+			notFound(w, r)
+			return
+		}
+
+		if err != nil && fallback != "" {
+			applySecurityHeaders(w.Header(), vhost)
+			http.ServeFile(w, r, fallback)
+			return
+		}
+		if err != nil {
+			notFound(w, r)
+			return
+		}
+
+		applySecurityHeaders(w.Header(), vhost)
+		inner.ServeHTTP(w, r)
+	})
+}
+
 func createStaticHandler(vhost VHost) (*vhostHandler, error) {
 	info, err := os.Stat(vhost.StaticDir)
 	if err != nil {
@@ -1001,65 +1210,28 @@ func createStaticHandler(vhost VHost) (*vhostHandler, error) {
 		return nil, fmt.Errorf("static_dir %q is not a directory", vhost.StaticDir)
 	}
 
-	fs := http.FileServer(http.Dir(vhost.StaticDir))
-
-	// Use a per-vhost ServeMux registered at the full route path (pathBase+"/").
-	// This mirrors the reference implementation exactly:
-	//   mux.Handle(routePath, http.StripPrefix(stripPrefix, fileServer))
-	//
-	// Because the mux pattern includes PathBase, http.ServeMux sets r.URL.Path
-	// correctly before FileServer sees it, so all generated hrefs and redirects
-	// already include PathBase — no response rewriting needed.
-	routePath := vhost.PathBase + "/"
+	// There is no ServeMux here: route() has already matched the vhost by
+	// Host, so this handler receives the request's full path and does the
+	// path_base trimming itself. stripPrefix is the prefix it removes; the
+	// FileServer behind it is wrapped in the same StripPrefix so the two agree
+	// on what a path relative to static_dir looks like.
 	stripPrefix := vhost.PathBase
 	if vhost.StaticStripPath != "" {
 		// Explicit override takes full control.
-		routePath = vhost.StaticStripPath + "/"
 		stripPrefix = vhost.StaticStripPath
 	}
-
-	log.Printf("Static [%s] routePath=%q stripPrefix=%q dir=%q", vhost.Hostname, routePath, stripPrefix, vhost.StaticDir)
-
-	fileHandler := http.StripPrefix(stripPrefix, fs)
-
-	if vhost.StaticFallback != "" {
-		staticDir := vhost.StaticDir
-		fallback := strings.TrimPrefix(vhost.StaticFallback, "/")
-		inner := fileHandler
-		fileHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			p := strings.TrimPrefix(r.URL.Path, stripPrefix)
-			if !strings.HasPrefix(p, "/") {
-				p = "/" + p
-			}
-
-			full := filepath.Join(staticDir, p)
-
-			f, err := os.Open(full)
-			if err == nil {
-				info, _ := f.Stat()
-				f.Close()
-
-				if !info.IsDir() {
-					inner.ServeHTTP(w, r)
-					return
-				}
-			}
-
-			http.ServeFile(w, r, filepath.Join(staticDir, fallback))
-		})
-		// fileHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 	// Derive on-disk path from the already-stripped URL.
-		// 	p := strings.TrimPrefix(r.URL.Path, stripPrefix)
-		// 	if !strings.HasPrefix(p, "/") {
-		// 		p = "/" + p
-		// 	}
-		// 	if _, serr := os.Stat(staticDir + p); os.IsNotExist(serr) {
-		// 		http.ServeFile(w, r, staticDir+"/"+fallback)
-		// 		return
-		// 	}
-		// 	inner.ServeHTTP(w, r)
-		// })
+	index := vhost.StaticIndex
+	if index == "" {
+		index = "index.html" // the value staticFileHandler falls back to
 	}
+
+	fs := http.FileServer(http.Dir(vhost.StaticDir))
+	fileHandler := staticFileHandler(vhost, stripPrefix, http.StripPrefix(stripPrefix, fs))
+
+	// Log the resolved settings, not the configured ones: an unset index is a
+	// real behaviour here, and hiding it as "" reads like none was chosen.
+	log.Printf("Static [%s] stripPrefix=%q dir=%q index=%q fallback=%q",
+		vhost.Hostname, stripPrefix, vhost.StaticDir, index, vhost.StaticFallback)
 
 	return &vhostHandler{
 		vhost: vhost,
@@ -1068,7 +1240,7 @@ func createStaticHandler(vhost VHost) (*vhostHandler, error) {
 		// Assigning StripPrefix(stripPrefix, fs) here silently discarded the
 		// wrapper and turned every SPA route into a 404.
 		staticFS: fileHandler,
-		// requiresAuth / auth / rsaPub are set by createVHostHandler
+		// requiresAuth / auth / rsaPub / trustLoopback are set by createVHostHandler
 	}, nil
 }
 
@@ -1368,6 +1540,14 @@ func decodeConfig(cfg *Config, data []byte) error {
 	// which every message below depends on.
 	root, err := parseSingleDocument(data)
 	if err != nil {
+		// yaml.v3 resolves an alias only after its anchor node has been seen,
+		// so "_shared: &shared" written below the vhosts that use it is an
+		// error rather than a forward reference. The library says "unknown
+		// anchor", which reads like the anchor is missing rather than merely
+		// late, and it does not say what to do about it.
+		if unk := unknownAnchorHint(err); unk != nil {
+			return unk
+		}
 		return err
 	}
 	doc := root.Content[0]
@@ -1420,7 +1600,31 @@ func decodeConfig(cfg *Config, data []byte) error {
 	if len(expandedRoot.Content) == 0 {
 		return emptyFileError
 	}
-	return expandedRoot.Content[0].Decode(cfg)
+	if err := expandedRoot.Content[0].Decode(cfg); err != nil {
+		// The line numbers in this message belong to the re-marshalled text,
+		// not to the file: expansion drops comments and rewrites values, so
+		// "line 1" here can be a different line in the file the operator has
+		// open. Say so, and point at the value they can search for.
+		if strings.Contains(string(data), "${") {
+			return fmt.Errorf("%w\n(line numbers below refer to the config after "+
+				"environment-variable expansion, not to the file; search for the "+
+				"value shown to find the line you meant)", err)
+		}
+		return err
+	}
+	return nil
+}
+
+// unknownAnchorHint turns yaml.v3's "unknown anchor" error into an
+// actionable one. It fires for both genuinely missing anchors and anchors
+// defined after their first use, which is the common case and the one the
+// original wording hides.
+func unknownAnchorHint(err error) error {
+	if err == nil || !strings.Contains(err.Error(), "unknown anchor") {
+		return nil
+	}
+	return fmt.Errorf("%w — an anchor must be defined before the line that uses "+
+		"it, so move the \"&name\" block above the entries that merge from it", err)
 }
 
 var (
@@ -1467,16 +1671,40 @@ func rejectImplicitlyBasedInts(n *yaml.Node, path string) error {
 			}
 		}
 	case yaml.ScalarNode:
-		// Tagged !!int by the parser. Only a plain (unquoted) scalar can be an
-		// octal literal, and only a leading zero makes it one; 0x/0o/0b are
-		// explicit bases and mean what they say.
-		if n.Tag == "!!int" && n.Style == 0 && isLeadingZeroInt(n.Value) {
-			return fmt.Errorf("%s: %q is read as %s in YAML (a leading zero means octal); "+
-				"write %s if you meant decimal",
-				path, n.Value, decimalOrUnknown(n.Value), strings.TrimLeft(n.Value, "0"))
+		// Only a plain (unquoted) scalar can be an octal literal, and only a
+		// leading zero makes it one; 0x/0o/0b are explicit bases and mean what
+		// they say.
+		//
+		// Both tags are checked. yaml.v3 resolves 0443 to the int 291 but 080 to
+		// the float 80, because 8 is not an octal digit — so an !!int-only check
+		// would reject port: 0443 while accepting port: 080, two spellings of the
+		// same typo. The rejected ones are the dangerous case (the number is
+		// actually changed); the accepted-looking ones are still ambiguous, and
+		// the message says which number this parser settled on.
+		if n.Style == 0 && (n.Tag == "!!int" || n.Tag == "!!float") && isLeadingZeroInt(n.Value) {
+			if n.Tag == "!!int" {
+				return fmt.Errorf("%s: %q is read as %s in YAML (a leading zero means octal); "+
+					"write %s if you meant decimal",
+					path, n.Value, decimalOrUnknown(n.Value), decimalSuggestion(n.Value))
+			}
+			return fmt.Errorf("%s: %q has a leading zero, which is how YAML spells octal, but "+
+				"%s is not a valid octal digit — this parser reads it as %s while a strict YAML 1.1 "+
+				"reader rejects it; write %s",
+				path, n.Value, firstNonOctalDigit(n.Value), decimalSuggestion(n.Value), decimalSuggestion(n.Value))
 		}
 	}
 	return nil
+}
+
+// firstNonOctalDigit returns the first digit in text that is outside 0-7, i.e.
+// the reason a leading-zero scalar is not a well-formed octal literal.
+func firstNonOctalDigit(text string) string {
+	for _, r := range text {
+		if r >= '8' && r <= '9' {
+			return string(r)
+		}
+	}
+	return ""
 }
 
 // isLeadingZeroInt reports whether text is a plain decimal-looking integer with
@@ -1503,6 +1731,22 @@ func isLeadingZeroInt(text string) bool {
 
 // decimalOrUnknown renders what YAML will make of a leading-zero literal, so
 // the message can say "0443 is read as 291" rather than merely objecting.
+// decimalSuggestion is the spelling to write instead of a leading-zero scalar:
+// the same digits without the leading zeros, or "0" if that would empty the
+// number ("00" is zero written twice, and "write <nothing>" is not advice).
+func decimalSuggestion(text string) string {
+	sign := ""
+	s := text
+	if strings.HasPrefix(s, "-") || strings.HasPrefix(s, "+") {
+		sign, s = s[:1], s[1:]
+	}
+	trimmed := strings.TrimLeft(s, "0")
+	if trimmed == "" {
+		return "0"
+	}
+	return sign + trimmed
+}
+
 func decimalOrUnknown(text string) string {
 	s := strings.TrimPrefix(strings.TrimPrefix(text, "+"), "-")
 	n, err := strconv.ParseInt(s, 8, 64)
@@ -1597,6 +1841,13 @@ func loadConfig() {
 	}
 
 	log.Printf("Loaded config: %s", config.String())
+	// Validate the access lists after the merge, against the values that will
+	// actually be consulted — and once, not per request.
+	if err := compileAccessLists(); err != nil {
+		// Not a warning: a list that does not parse is a list that denies
+		// nobody, or everybody, and running with it is the failure this catches.
+		log.Fatalf("invalid IP list: %v", err)
+	}
 
 	// Carried to main(), where the listeners actually exist. Checking the flags
 	// here would mean guessing which listeners get built; guessing wrong in the
@@ -1815,6 +2066,31 @@ func validateJWT(r *http.Request, h *vhostHandler) (*jwtResult, error) {
 // matches the token's exp claim. Errors are intentionally swallowed — clients
 // that do not support cookies (e.g. API callers) must keep using the
 // Authorization header or ?access_token= on every request.
+// connectionIsHTTPS reports whether the request really arrived over TLS.
+//
+// The session cookie used to be marked Secure from vhost.SSLEnabled, which is
+// what the file says about the listener, not what happened to this request.
+// The two disagree in the direction that matters: a cookie handed out on a
+// plaintext connection while carrying a Secure flag that promises it never
+// travels in the clear.
+//
+// A TLS-terminating proxy in front of this one is a legitimate reason for the
+// local connection to be plain while the client's view is HTTPS. That has to be
+// stated in the config, because X-Forwarded-Proto is a header the caller writes:
+// trusting it unconditionally would let a plaintext request claim "https" and
+// would also let a caller force the flag off by sending "http".
+func connectionIsHTTPS(r *http.Request, vhost VHost) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !vhost.TrustForwardedProto {
+		return false
+	}
+	// Only a single, exact value counts. "https,http" and "httpsx" are someone
+	// else's header, not a fact about this connection.
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
 func setSessionCookie(w http.ResponseWriter, r *http.Request, res *jwtResult, vhost VHost) {
 	ttl := time.Until(res.expiry)
 	if ttl <= 0 {
@@ -1832,7 +2108,7 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, res *jwtResult, vh
 		MaxAge:   int(ttl.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   vhost.SSLEnabled,
+		Secure:   connectionIsHTTPS(r, vhost),
 	}
 	// Best-effort: if the client ignores Set-Cookie we simply fall through.
 	// http.SetCookie itself never returns an error; we just guard against
@@ -1955,7 +2231,7 @@ var csrfNonce = func() string {
 // setCSRFNonceCookie plants the double-submit nonce and returns the value that
 // must be echoed in the form. Same attributes as the session cookie so a
 // Secure-only session cookie is not weakened by a plain-text nonce cookie.
-func setCSRFNonceCookie(w http.ResponseWriter, vhost VHost) string {
+func setCSRFNonceCookie(w http.ResponseWriter, r *http.Request, vhost VHost) string {
 	if csrfNonce == "" {
 		return ""
 	}
@@ -1969,7 +2245,7 @@ func setCSRFNonceCookie(w http.ResponseWriter, vhost VHost) string {
 		Path:     cookiePath,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   vhost.SSLEnabled,
+		Secure:   connectionIsHTTPS(r, vhost),
 	})
 	return csrfNonce
 }
@@ -1988,7 +2264,8 @@ func checkCSRFNonce(r *http.Request, vhost VHost) bool {
 	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(csrfNonce)) == 1
 }
 
-func serveLoginPage(w http.ResponseWriter, r *http.Request, vhost VHost) {
+func serveLoginPage(w http.ResponseWriter, r *http.Request, h *vhostHandler) {
+	vhost := h.vhost
 	next := r.URL.Query().Get("next")
 	if next == "" {
 		base := vhost.PathBase
@@ -2004,9 +2281,9 @@ func serveLoginPage(w http.ResponseWriter, r *http.Request, vhost VHost) {
 
 	switch r.Method {
 	case http.MethodPost:
-		serveLoginPost(w, r, vhost, next)
+		serveLoginPost(w, r, h, next)
 	default:
-		serveLoginGet(w, r, next, vhost)
+		serveLoginGet(w, r, next, h.vhost)
 	}
 }
 
@@ -2014,7 +2291,7 @@ func serveLoginPage(w http.ResponseWriter, r *http.Request, vhost VHost) {
 // cookie that serveLoginPost requires, and sends no-store so the browser never
 // re-uses a stale nonce page from cache.
 func serveLoginGet(w http.ResponseWriter, r *http.Request, next string, vhost VHost) {
-	nonce := setCSRFNonceCookie(w, vhost)
+	nonce := setCSRFNonceCookie(w, r, vhost)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusUnauthorized)
@@ -2024,10 +2301,11 @@ func serveLoginGet(w http.ResponseWriter, r *http.Request, next string, vhost VH
 // serveLoginPost validates the submitted token, sets the session cookie on
 // success, and redirects to next. On failure it re-renders the form with an
 // error message — never a bare 401 so the user can try again.
-func serveLoginPost(w http.ResponseWriter, r *http.Request, vhost VHost, next string) {
+func serveLoginPost(w http.ResponseWriter, r *http.Request, h *vhostHandler, next string) {
+	vhost := h.vhost
 	fail := func(msg string) {
 		// Re-plant the nonce so a retry from the re-rendered form still works.
-		nonce := setCSRFNonceCookie(w, vhost)
+		nonce := setCSRFNonceCookie(w, r, vhost)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -2065,26 +2343,12 @@ func serveLoginPost(w http.ResponseWriter, r *http.Request, vhost VHost, next st
 	synthReq := r.Clone(r.Context())
 	synthReq.Header.Set("Authorization", "Bearer "+tokenStr)
 
-	// We need a vhostHandler to call validateJWT; build a minimal one.
-	// resolveAuth already ran at startup — we just need the cached pub key.
-	// Find the real handler from the portGroup via the host header.
-	// Simpler: call validateJWT directly with a temporary handler shell that
-	// carries only what the function needs (auth mode + key material).
-	//
-	// Because we cannot cheaply look up the portGroup here, we rely on the
-	// vhost value passed in (which was captured from the real handler above).
-	mode, rsaPub, err := resolveAuth(vhost)
-	if err != nil {
-		nonce := setCSRFNonceCookie(w, vhost)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = loginPageTmpl(w, next, "Server auth configuration error.", vhost.PathBase, nonce)
-		return
-	}
-	tmpHandler := &vhostHandler{vhost: vhost, auth: mode, rsaPub: rsaPub, requiresAuth: true}
-
-	res, err := validateJWT(synthReq, tmpHandler)
+	// Validate against the handler built at startup, which already holds the
+	// auth mode and the parsed key. Re-resolving here opened and re-parsed the
+	// key material on every login POST — including every failed one, which is the
+	// case a caller controls — and let a file changed after startup make the
+	// login page accept a token the proxy would reject a moment later.
+	res, err := validateJWT(synthReq, h)
 	if err != nil {
 		if DEBUG {
 			log.Printf("Login page token rejected for %s: %v", vhost.Hostname, err)
@@ -2238,6 +2502,35 @@ const loginHTML = `<!DOCTYPE html>
 </html>`
 
 // -----------------------------------------------------------------------
+// Static file path helpers
+// -----------------------------------------------------------------------
+
+// isDotfilePath reports whether any segment of a URL path begins with a dot.
+// A static directory is not the place to publish .env, .git or .ssh, and
+// http.FileServer serves them happily, so the check has to be explicit.
+func isDotfilePath(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// withinDir reports whether target resolves to a location inside dir. Every
+// path handed to ServeFile goes through it: filepath.Join cleans ".." away
+// rather than containing it, so "/../../etc/passwd" joins to a sibling of the
+// static directory instead of staying inside it.
+func withinDir(dir, target string) bool {
+	rel, err := filepath.Rel(dir, target)
+	if err != nil {
+		return false
+	}
+	rel = filepath.Clean(rel)
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// -----------------------------------------------------------------------
 // IP helpers
 // -----------------------------------------------------------------------
 
@@ -2249,13 +2542,83 @@ func ipFromRequest(r *http.Request) string {
 	return ip
 }
 
-func isLocalhost(ip string) bool {
-	return ip == "127.0.0.1" || ip == "::1" || ip == "localhost"
+// isLoopbackAddr reports whether the peer came from the loopback interface.
+//
+// The helper it replaces compared text and also accepted "localhost", which
+// was unreachable: net.SplitHostPort(r.RemoteAddr) always yields a numeric
+// address, so that branch never ran and hid the fact that the whole check was
+// textual. The forms below are the ones a peer can really present — IPv4
+// loopback, IPv6 loopback, the IPv4-mapped form a client arrives in when the
+// listener is dual-stack, and any address in 127.0.0.0/8 (a peer bound to
+// 127.0.0.2 is still loopback). Consulted only when a vhost sets
+// trust_loopback.
+func isLoopbackAddr(ip string) bool {
+	parsed := net.ParseIP(ip)
+	return parsed != nil && parsed.IsLoopback()
+}
+
+// Access lists are compiled once at startup instead of per request.
+//
+// The per-request path called net.ParseCIDR for every entry of every request,
+// and — the part that mattered — discarded the error: "192.168.20/24" parsed
+// to nothing and simply never matched. A typo in allowed_ips therefore locked
+// out every client, loopback included, with no log line; a typo in denied_ips
+// failed open, silently never denying. Compiling up front makes both a startup
+// error that names the offending entry, and the hot path becomes a comparison
+// against a parsed network.
+type ipRule struct {
+	cidr  *net.IPNet // non-nil for a CIDR entry
+	exact string     // canonical address text for a bare-IP entry, "" otherwise
+}
+
+var (
+	deniedRules  []ipRule
+	allowedRules []ipRule
+)
+
+// compileAccessLists validates both lists. Called once, after the config is
+// final (file plus flags), because a flag may populate a list the file left
+// empty and the error has to describe the value the operator actually wrote.
+func compileAccessLists() error {
+	denied, err := compileIPRules(config.DeniedIPs, "denied_ips")
+	if err != nil {
+		return err
+	}
+	allowed, err := compileIPRules(config.AllowedIPs, "allowed_ips")
+	if err != nil {
+		return err
+	}
+	deniedRules = denied
+	allowedRules = allowed
+	return nil
+}
+
+// compileIPRules rejects anything that is neither a bare IP address nor a CIDR
+// block. Surrounding whitespace is tolerated — "10.0.3.1 " is a stray space in
+// a YAML list, not a different address.
+func compileIPRules(list []string, which string) ([]ipRule, error) {
+	rules := make([]ipRule, 0, len(list))
+	for _, raw := range list {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return nil, fmt.Errorf("%s: empty entry", which)
+		}
+		if _, ipNet, err := net.ParseCIDR(entry); err == nil {
+			rules = append(rules, ipRule{cidr: ipNet})
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			rules = append(rules, ipRule{exact: ip.String()})
+			continue
+		}
+		return nil, fmt.Errorf("%s: %q is not an IP address or CIDR block", which, raw)
+	}
+	return rules, nil
 }
 
 func isIPDenied(ip string) bool {
-	for _, p := range config.DeniedIPs {
-		if matchIP(ip, p) {
+	for _, r := range deniedRules {
+		if r.matches(ip) {
 			return true
 		}
 	}
@@ -2263,30 +2626,33 @@ func isIPDenied(ip string) bool {
 }
 
 func isIPAllowed(ip string) bool {
-	if len(config.AllowedIPs) == 0 {
+	if len(allowedRules) == 0 {
 		return true
 	}
-	for _, p := range config.AllowedIPs {
-		if matchIP(ip, p) {
+	for _, r := range allowedRules {
+		if r.matches(ip) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchIP(ip, pattern string) bool {
-	if ip == pattern {
-		return true
-	}
-	_, ipNet, err := net.ParseCIDR(pattern)
-	if err != nil {
-		return false
-	}
+// matches compares addresses, not text. The peer arrives in a canonical form
+// (SplitHostPort of RemoteAddr), and a peer reaching a dual-stack listener can
+// present the IPv4-mapped form "::ffff:10.0.0.1" — which net.ParseIP resolves
+// to 10.0.0.1, so a "10.0.0.0/8" entry still denies it. A text compare missed
+// that, and it also missed any entry spelled differently from the peer (a
+// leading zero is now rejected at startup rather than silently matching only
+// itself).
+func (r ipRule) matches(ip string) bool {
 	parsed := net.ParseIP(ip)
 	if parsed == nil {
 		return false
 	}
-	return ipNet.Contains(parsed)
+	if r.cidr != nil {
+		return r.cidr.Contains(parsed)
+	}
+	return parsed.String() == r.exact
 }
 
 // String renders the config for the startup log with secrets redacted. The
@@ -2471,6 +2837,16 @@ func checkUnknownFields(n *yaml.Node, typ reflect.Type, path string) error {
 					// anchor for merge keys, e.g. "_defaults: &common". YAML has no
 					// comments-that-carry-data construct otherwise, and without this
 					// there is no legal place to put a shared block at the top level.
+					//
+					// The holder's own name is not a setting, but its contents are,
+					// so they are checked here against every key the file could
+					// legitimately merge it into. Checking only through the alias
+					// would miss the common case of a shared block that nothing
+					// currently uses — where a typo is exactly as dead as it would
+					// be in a vhost, and just as invisible.
+					if err := checkKeysAgainstMap(val, holderFieldMap(), path+"."+key.Value); err != nil {
+						return err
+					}
 					continue
 				}
 				child := joinPath(path, key.Value)
@@ -2514,6 +2890,56 @@ func yamlFieldMap(typ reflect.Type) map[string]reflect.Type {
 		out[name] = f.Type
 	}
 	return out
+}
+
+// holderFieldMap is the set of keys accepted inside a "_name: &anchor" block:
+// the union of the top-level and per-vhost keys, because a shared block is
+// merged into whichever of those uses it and the file cannot say which.
+func holderFieldMap() map[string]reflect.Type {
+	out := yamlFieldMap(reflect.TypeOf(Config{}))
+	for name, typ := range yamlFieldMap(reflect.TypeOf(VHost{})) {
+		out[name] = typ
+	}
+	return out
+}
+
+// checkKeysAgainstMap walks a value checking mapping keys against a fixed set,
+// used for holder blocks where there is no single struct that describes them.
+func checkKeysAgainstMap(n *yaml.Node, fields map[string]reflect.Type, path string) error {
+	if n == nil {
+		return nil
+	}
+	switch n.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, c := range n.Content {
+			if err := checkKeysAgainstMap(c, fields, path); err != nil {
+				return err
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			key, val := n.Content[i], n.Content[i+1]
+			if key.Value == "<<" {
+				if err := checkKeysAgainstMap(val, fields, path); err != nil {
+					return err
+				}
+				continue
+			}
+			ft, known := fields[key.Value]
+			if !known {
+				return unknownFieldError(key, nil, path, fields)
+			}
+			// A map field (custom_headers, response_headers) is keyed by
+			// operator-chosen names, so its children have no schema to check.
+			if t := derefType(ft); t.Kind() == reflect.Map && t.Elem().Kind() == reflect.String {
+				continue
+			}
+			if err := checkKeysAgainstMap(val, fields, path+"."+key.Value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func unknownFieldError(key *yaml.Node, typ reflect.Type, path string, fields map[string]reflect.Type) error {

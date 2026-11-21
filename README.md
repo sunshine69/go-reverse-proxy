@@ -55,7 +55,64 @@ If not exists the command will extract default embed one to the current dir, you
     }
   ]
 }
+
+The same file in YAML, which is the format `config.yaml` uses:
+
+```yaml
+port: 8080
+
+# Both lists are validated at startup; a typo is an error, not an inert rule.
+allowed_ips: ["192.168.1.0/24"]
+denied_ips: []
+
+vhosts:
+  - hostname: example.com
+    upstream_url: https://backend.example.com
+    jwt_secret: "${JWT_SECRET}"
+    ssl_enabled: true
+    ssl_cert: cert.pem
+    ssl_key: key.pem
+    # custom_headers are sent to the UPSTREAM (response_headers are what the
+    # browser sees). An empty value removes the header rather than sending it
+    # blank — use it to drop a header the client would otherwise pass through.
+    custom_headers:
+      X-Request-Id: "abc123"
+      X-Forwarded-For: ""      # drop a header the client would pass through
+                               # (an authenticating vhost already strips
+                               # Authorization on its own)
+
+  - hostname: api.internal
+    upstream_url: http://127.0.0.1:3000
+    jwt_secret: "${JWT_SECRET}"
+    # This upstream runs its own JWT checks, so it needs the header back:
+    forward_authorization: true
+    # trust_loopback: true     # let a 127.0.0.1 peer through with no token
+
+  - hostname: spa.example.com
+    static_dir: public
+    static_fallback: index.html   # serve this for unknown paths (SPA routing)
+    static_index: index.html      # which file a directory resolves to
 ```
+
+A YAML anchor keeps repeated settings in one place — `config.prod.yaml` does this:
+
+```yaml
+_shared: &shared
+  port: 443
+  ssl_enabled: true
+
+vhosts:
+  - <<: *shared
+    hostname: a.example.com
+    upstream_url: http://127.0.0.1:3000
+```
+
+Two things the loader insists on, because both fail silently in plain YAML. An
+anchor must be **defined above** the vhosts that merge from it — `yaml.v3` does
+not look ahead, and its error says `unknown anchor`, which reads like a typo in
+the name rather than a matter of ordering. And a `_`-prefixed holder is not a
+setting itself, but everything inside it is: a typo in `_shared` is a startup
+error naming the line, whether or not any vhost currently merges from it.
 
 ### 🚀 Command Line Flags (overrides config file)
 ```bash
@@ -110,12 +167,33 @@ error too — the embedded template is extracted only for the default
 ### 🔒 Authentication
 - JWT validation with:
   - HMAC (symmetric) or RSA (asymmetric)
-  - Token verification from `Authorization` header
+  - Token verification from `Authorization` header, a session cookie, or
+    `?access_token=` on the URL
+  - A built-in login page per vhost at `<path_base>/__auth`
   - Optional IP-based access control
+- **What the upstream is given.** A vhost that authenticates strips the client's
+  `Authorization` header and removes `?access_token=` before proxying: that
+  credential authorised *this* request, and forwarding it puts a token in the
+  upstream's access log. An unauthenticated vhost forwards both, because there the
+  credential may be the upstream's own. Override per vhost with
+  `forward_authorization` and `strip_access_token`.
+- **Session cookie flags.** `HttpOnly`, `SameSite=Lax`, `Path` = `path_base`, and
+  `Secure` set from the **connection** the request arrived on — not from
+  `ssl_enabled` in the file. A vhost with `ssl_enabled: true` that is reached in
+  the clear issues the cookie *without* `Secure`, because that is the truth about
+  that request; claiming otherwise would tell the browser something the transport
+  does not. When TLS terminates at a proxy in front of this one, set
+  `trust_forwarded_proto: true` to accept `X-Forwarded-Proto: https` as evidence.
+  Off by default: that header is written by the caller, so trusting it
+  unconditionally lets a plaintext request claim to be HTTPS.
 
 ### 🧩 Access Control
-- Allow/deny IPs via CIDR notation
-- Localhost bypasses authentication
+- Allow/deny IPs via CIDR notation, checked against the TCP peer address. Both
+  lists are validated at startup, so a malformed entry is an error naming the
+  entry rather than a rule that silently matches nothing
+- **Loopback does not bypass authentication.** It used to, unconditionally, which
+  meant a sidecar or an SSRF gadget on the same host was proxied with no
+  credential at all. Set `trust_loopback: true` on a vhost to restore that
 
 ---
 

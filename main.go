@@ -1363,14 +1363,15 @@ func loadTLSConfig(grp *portGroup) (*tls.Config, error) {
 	}
 
 	return &tls.Config{
-		MinVersion:       tls.VersionTLS12,
-		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
-		CipherSuites: []uint16{
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-		},
+		MinVersion: tls.VersionTLS12,
+		// Let go auto select so it has best post quantum resistant kx
+		//CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+		//CipherSuites: []uint16{
+		//	tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		//	tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		//	tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+		//	tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		//},
 		Certificates: certs,
 		GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if info.ServerName != "" {
